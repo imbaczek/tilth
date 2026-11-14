@@ -1,5 +1,13 @@
 use std::process::Command;
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
+#[expect(
+    clippy::expect_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn cli_output(args: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_tilth"))
         .args(args)

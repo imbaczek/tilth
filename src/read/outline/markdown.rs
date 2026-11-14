@@ -6,10 +6,8 @@ use crate::lang::outline::parse_markdown;
 use crate::read::heading_sections_from_tree;
 
 pub fn outline(buf: &[u8], max_lines: usize) -> String {
-    let Ok(content) = std::str::from_utf8(buf) else {
-        return String::new();
-    };
-    let Some(tree) = parse_markdown(content) else {
+    let content = String::from_utf8_lossy(buf);
+    let Some(tree) = parse_markdown(&content) else {
         return String::new();
     };
     let lines: Vec<&str> = content.lines().collect();
@@ -35,10 +33,8 @@ pub fn outline(buf: &[u8], max_lines: usize) -> String {
 
 /// TOC addresses retain their global indices across page boundaries.
 pub(crate) fn outline_page(buf: &[u8], page: crate::listing::Page) -> (String, usize) {
-    let Ok(content) = std::str::from_utf8(buf) else {
-        return (String::new(), 0);
-    };
-    let Some(tree) = parse_markdown(content) else {
+    let content = String::from_utf8_lossy(buf);
+    let Some(tree) = parse_markdown(&content) else {
         return (String::new(), 0);
     };
     let lines: Vec<_> = content.lines().collect();
@@ -48,6 +44,10 @@ pub(crate) fn outline_page(buf: &[u8], page: crate::listing::Page) -> (String, u
     (render_sections(&sections[start..end]), total)
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "by design: TOC addresses are generated with the toc: prefix"
+)]
 fn render_sections(sections: &[crate::read::HeadingSection]) -> String {
     let rows: Vec<_> = sections
         .iter()
@@ -153,7 +153,7 @@ mod tests {
         assert_eq!(capped_rows, full_rows);
         assert!(capped.contains("(1 code blocks)"), "{capped}");
         assert!(!capped.contains("Sibling"), "{capped}");
-        assert!(outline(input, 0).is_empty());
+        assert_eq!(outline(input, 0), "");
     }
 
     #[test]

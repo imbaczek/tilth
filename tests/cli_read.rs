@@ -1,6 +1,10 @@
 use std::fs;
 use std::process::{Command, Output};
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn read(root: &std::path::Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_tilth"))
         .current_dir(root)
@@ -9,6 +13,14 @@ fn read(root: &std::path::Path, args: &[&str]) -> Output {
         .output()
         .unwrap()
 }
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn text(output: &Output) -> String {
     assert!(
         output.status.success(),
@@ -26,7 +38,7 @@ fn explicit_read_handles_extensionless_files_and_does_not_search_missing_paths()
     assert!(text(&read(root.path(), &["notes"])).contains("unique text"));
     let missing = read(root.path(), &["missing"]);
     assert!(!missing.status.success());
-    assert!(missing.stdout.is_empty());
+    assert_eq!(missing.stdout, [] as [u8; 0]);
 }
 
 #[test]
@@ -139,6 +151,10 @@ fn section_before_read_is_applied_and_combines_with_repeated_sections() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn markdown_section_titles_report_ambiguity_and_accept_toc_addresses() {
     let root = tempfile::tempdir().unwrap();
     fs::write(

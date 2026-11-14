@@ -1,16 +1,16 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use crate::lang::detect_file_type;
-use crate::lang::outline::get_outline_entries;
-use crate::types::{FileType, OutlineEntry, OutlineKind};
+use tilth_core::lang::detect_file_type_with_content;
+use tilth_core::lang::outline::get_outline_entries;
+use tilth_core::types::{FileType, OutlineEntry, OutlineKind};
 
-use super::matching::{build_diff_symbols, match_symbols};
+use super::matching::{build_symbols, match_symbols};
 use super::{
-    ChangeType, Conflict, DiffLine, DiffLineKind, DiffSource, FileDiff, FileOverlay, FileStatus,
-    MatchConfidence, SymbolChange,
+    ChangeType, Conflict, DiffLine, DiffLineKind, FileDiff, FileOverlay, FileStatus, Hunk,
+    MatchConfidence, Side, Sides, SymbolChange,
 };
+use crate::git::{Git, GitError};
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -18,79 +18,73 @@ use super::{
 
 /// Build a structural overlay for a single file diff.
 ///
-/// Fetches old/new content based on `source`, outlines both versions,
-/// runs three-phase symbol matching, and attributes diff hunks to functions.
-/// `repo` anchors git commands and working-tree reads when the diff targets a
-/// checkout other than the process cwd.
-pub(crate) fn compute_overlay(
-    file_diff: &FileDiff,
-    source: &DiffSource,
-    repo: Option<&Path>,
-) -> FileOverlay {
-    let path = &file_diff.path;
-
-    // Binary or generated files — empty overlay, formatter handles display.
-    if file_diff.is_binary || file_diff.is_generated {
-        return FileOverlay {
-            path: path.clone(),
-            symbol_changes: Vec::new(),
-            attributed_hunks: Vec::new(),
-            conflicts: Vec::new(),
-            new_content: None,
-        };
-    }
-
-    let mut overlay = match file_diff.status {
-        FileStatus::Modified => compute_modified(file_diff, source, repo),
-        FileStatus::Added => compute_added(file_diff, source, repo),
-        FileStatus::Deleted => compute_deleted(file_diff, source, repo),
-        FileStatus::Renamed => compute_renamed(file_diff, source, repo),
+/// Reads the old and new content from `sides`, outlines both versions, runs
+/// three-phase symbol matching, and gives every patch line to the innermost
+/// symbol that holds it (see `attribute_lines`). Lines no symbol takes, and
+/// all lines of a file with no outline, stay visible in `other_lines`.
+/// `repo` anchors git commands and working-tree reads.
+pub(crate) fn compute_overlay(file_diff: &FileDiff, sides: &Sides, repo: &Path) -> FileOverlay {
+    let (added, removed) = count_changed_lines(&file_diff.hunks);
+    let mut overlay = FileOverlay {
+        path: file_diff.path.clone(),
+        old_path: file_diff.old_path.clone(),
+        symbol_changes: Vec::new(),
+        other_lines: Vec::new(),
+        added,
+        removed,
+        conflicts: Vec::new(),
+        is_generated: file_diff.is_generated,
+        is_binary: file_diff.is_binary,
+        read_error: None,
     };
-    // Unsupported grammars, added/deleted files and unavailable blobs still
-    // have a patch. Never silently discard its lines or report zero totals.
-    if overlay.attributed_hunks.is_empty() {
-        overlay.attributed_hunks = attribute_hunks(&file_diff.hunks, &[], &[], &[]);
+
+    // Binary or generated files: counts only, the formatter summarizes them.
+    if file_diff.is_binary || file_diff.is_generated {
+        return overlay;
     }
+
+    let mut changes = match file_contents(file_diff, sides, repo) {
+        // When either side cannot be read, matching would report every
+        // symbol as added or deleted. Skip it and keep the reason; the lines
+        // still show.
+        Err(e) => {
+            overlay.read_error = Some(e);
+            Vec::new()
+        }
+        Ok((old, new)) => {
+            let old_path = file_diff.old_path.as_deref().unwrap_or(&file_diff.path);
+            symbol_changes(old_path, &file_diff.path, &old, &new)
+        }
+    };
+    // A whole added or deleted file lists its declarations, not its imports.
+    if matches!(file_diff.status, FileStatus::Added | FileStatus::Deleted) {
+        changes.retain(|c| !matches!(c.kind, OutlineKind::Import | OutlineKind::Export));
+    }
+    overlay.other_lines = attribute_lines(&file_diff.hunks, &mut changes);
+    overlay.symbol_changes = changes;
     overlay
 }
 
 /// Cross-file move detection: match Deleted symbols in one file with Added
-/// symbols in another by (kind, name). Unique pairs become `Moved{old_path}`.
+/// symbols in another by kind and qualified name, so a method moves only
+/// within its own type. Unique pairs become `Moved{old_path}`.
 pub(crate) fn cross_file_matching(overlays: &mut [FileOverlay]) {
     // Collect all Deleted and Added symbols with their overlay index + change index.
-    let mut deleted: HashMap<(OutlineKind, String, u64), Vec<(usize, usize)>> = HashMap::new();
-    let mut added: HashMap<(OutlineKind, String, u64), Vec<(usize, usize)>> = HashMap::new();
+    let mut deleted: HashMap<(OutlineKind, String), Vec<(usize, usize)>> = HashMap::new();
+    let mut added: HashMap<(OutlineKind, String), Vec<(usize, usize)>> = HashMap::new();
 
     for (oi, overlay) in overlays.iter().enumerate() {
         for (ci, change) in overlay.symbol_changes.iter().enumerate() {
             match &change.change {
                 ChangeType::Deleted => {
                     deleted
-                        .entry((
-                            change.kind,
-                            change
-                                .name
-                                .rsplit("::")
-                                .next()
-                                .unwrap_or(&change.name)
-                                .to_string(),
-                            change.structural_hash,
-                        ))
+                        .entry((change.kind, change.qualified_name()))
                         .or_default()
                         .push((oi, ci));
                 }
                 ChangeType::Added => {
                     added
-                        .entry((
-                            change.kind,
-                            change
-                                .name
-                                .rsplit("::")
-                                .next()
-                                .unwrap_or(&change.name)
-                                .to_string(),
-                            change.structural_hash,
-                        ))
+                        .entry((change.kind, change.qualified_name()))
                         .or_default()
                         .push((oi, ci));
                 }
@@ -136,39 +130,44 @@ pub(crate) fn cross_file_matching(overlays: &mut [FileOverlay]) {
         }
     }
 
-    // Apply deferred mutations.
+    // Each change takes at most one mutation, so their order does not matter.
     for (oi, ci, change, confidence) in mutations {
         overlays[oi].symbol_changes[ci].change = change;
         overlays[oi].symbol_changes[ci].match_confidence = confidence;
     }
 }
 
-/// Warn when the same symbol name has multiple signature changes across files.
-pub(crate) fn signature_warnings(overlays: &[FileOverlay]) -> Vec<String> {
-    let mut counts: HashMap<String, u32> = HashMap::new();
+/// Warn when the same symbol has its signature changed in several files.
+/// Sorted, so the warnings come out in the same order every run.
+pub(crate) fn signature_warnings<'a>(
+    overlays: impl IntoIterator<Item = &'a FileOverlay>,
+) -> Vec<String> {
+    let mut counts: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
     for overlay in overlays {
         for change in &overlay.symbol_changes {
             if matches!(change.change, ChangeType::SignatureChanged) {
-                *counts.entry(change.name.clone()).or_default() += 1;
+                *counts.entry(change.qualified_name()).or_default() += 1;
             }
         }
     }
 
-    let mut warnings: Vec<_> = counts
+    counts
         .into_iter()
         .filter(|(_, count)| *count > 1)
         .map(|(name, count)| {
             format!("warning: `{name}` signature changed in {count} locations — check callers")
         })
-        .collect();
-    warnings.sort();
-    warnings
+        .collect()
 }
 
 /// Scan a file for merge conflict markers and extract conflict blocks.
-pub(crate) fn detect_conflicts(path: &Path, repo: Option<&Path>) -> Vec<Conflict> {
-    let disk = on_disk(repo, path);
-    let Ok(content) = std::fs::read_to_string(&disk) else {
+pub(crate) fn detect_conflicts(path: &Path, repo: &Path) -> Vec<Conflict> {
+    let disk = repo.join(path);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the structural diff reads strictly until #312"
+    )]
+    let Ok(content) = tilth_core::source::read_to_string(&disk) else {
         return Vec::new();
     };
 
@@ -199,7 +198,7 @@ pub(crate) fn detect_conflicts(path: &Path, repo: Option<&Path>) -> Vec<Conflict
                 let theirs = lines[sep + 1..e].join("\n");
 
                 // Find enclosing function via outline.
-                let ft = detect_file_type(path);
+                let ft = detect_file_type_with_content(path, &content);
                 let enclosing_fn = if let FileType::Code(lang) = ft {
                     let entries = get_outline_entries(&content, lang);
                     find_enclosing_function(&entries, (start + 1) as u32)
@@ -224,342 +223,156 @@ pub(crate) fn detect_conflicts(path: &Path, repo: Option<&Path>) -> Vec<Conflict
     conflicts
 }
 
+/// Added and removed lines in a file's patch.
+pub(crate) fn count_changed_lines(hunks: &[Hunk]) -> (usize, usize) {
+    let lines = || hunks.iter().flat_map(|h| &h.lines);
+    let count = |kind| lines().filter(|l| l.kind == kind).count();
+    (count(DiffLineKind::Added), count(DiffLineKind::Removed))
+}
+
 // ---------------------------------------------------------------------------
-// Per-status overlay builders
+// Symbols
 // ---------------------------------------------------------------------------
 
-fn compute_modified(file_diff: &FileDiff, source: &DiffSource, repo: Option<&Path>) -> FileOverlay {
-    let path = &file_diff.path;
-    let Ok(old_content) = get_old_content(path, file_diff.old_path.as_deref(), source, repo) else {
-        // git error fetching old side — skip symbol analysis to avoid
-        // confidently-wrong all-Added overlay.
-        return FileOverlay {
-            path: path.clone(),
-            symbol_changes: Vec::new(),
-            attributed_hunks: Vec::new(),
-            conflicts: Vec::new(),
-            new_content: None,
-        };
+/// Match the symbols of the old and new content of one file. Each side is
+/// read in its own language, from its own path and content: a rename can
+/// change the extension, and a `.h` can gain or lose C++. A side that is not
+/// code, or has no outline, has no symbols; when neither has any, there is
+/// nothing to match.
+fn symbol_changes(old_path: &Path, path: &Path, old: &str, new: &str) -> Vec<SymbolChange> {
+    let symbols = |path: &Path, content: &str| match detect_file_type_with_content(path, content) {
+        FileType::Code(lang) if !content.is_empty() => Some(build_symbols(content, lang)),
+        _ => None,
     };
-    let Ok(new_content) = get_new_content(path, source, repo) else {
-        return FileOverlay {
-            path: path.clone(),
-            symbol_changes: Vec::new(),
-            attributed_hunks: Vec::new(),
-            conflicts: Vec::new(),
-            new_content: None,
-        };
-    };
+    let (old_syms, new_syms) = (symbols(old_path, old), symbols(path, new));
+    if old_syms.is_none() && new_syms.is_none() {
+        return Vec::new();
+    }
+    match_symbols(&old_syms.unwrap_or_default(), &new_syms.unwrap_or_default())
+}
 
-    let ft = detect_file_type(path);
-    let (symbol_changes, attributed_hunks) = if let FileType::Code(lang) = ft {
-        let old_entries = get_outline_entries(&old_content, lang);
-        let new_entries = get_outline_entries(&new_content, lang);
-
-        if old_entries.is_empty() && new_entries.is_empty() {
-            // No grammar support or empty outlines — skip symbol analysis.
-            (Vec::new(), Vec::new())
-        } else {
-            let old_syms = build_diff_symbols(&old_entries, &old_content, lang);
-            let new_syms = build_diff_symbols(&new_entries, &new_content, lang);
-            let changes = match_symbols(&old_syms, &new_syms);
-            let attributed = attribute_hunks(&file_diff.hunks, &changes, &old_syms, &new_syms);
-            (changes, attributed)
+/// Give each patch line to the innermost symbol whose span holds it: a
+/// removed line by its old line number, any other line by its new one. A
+/// changed line goes only to a changed symbol; a context line goes to any
+/// symbol, so the context inside an unchanged symbol stays with it. Returns
+/// the lines no symbol takes. Within one hunk, a symbol (or the outside)
+/// that receives only context lines receives none, so an unchanged symbol
+/// never receives any.
+fn attribute_lines(hunks: &[Hunk], changes: &mut [SymbolChange]) -> Vec<DiffLine> {
+    let mut other = Vec::new();
+    for hunk in hunks {
+        let mut groups: Vec<(Option<usize>, Vec<DiffLine>)> = Vec::new();
+        for line in &hunk.lines {
+            let owner = innermost_owner(changes, line);
+            match groups.iter_mut().find(|(o, _)| *o == owner) {
+                Some((_, lines)) => lines.push(line.clone()),
+                None => groups.push((owner, vec![line.clone()])),
+            }
         }
-    } else {
-        // Non-code file — no symbol analysis.
-        (Vec::new(), Vec::new())
-    };
-
-    FileOverlay {
-        path: path.clone(),
-        symbol_changes,
-        attributed_hunks,
-        conflicts: Vec::new(),
-        new_content: Some(new_content),
+        for (owner, lines) in groups {
+            if lines.iter().all(|l| l.kind == DiffLineKind::Context) {
+                continue;
+            }
+            match owner {
+                Some(i) => changes[i].lines.extend(lines),
+                None => other.extend(lines),
+            }
+        }
     }
+    other
 }
 
-fn compute_added(file_diff: &FileDiff, source: &DiffSource, repo: Option<&Path>) -> FileOverlay {
-    let path = &file_diff.path;
-    let Ok(new_content) = get_new_content(path, source, repo) else {
-        return FileOverlay {
-            path: path.clone(),
-            symbol_changes: Vec::new(),
-            attributed_hunks: Vec::new(),
-            conflicts: Vec::new(),
-            new_content: None,
-        };
-    };
-
-    let symbols = symbols_for_content(&new_content, path);
-    let symbol_changes = match_symbols(&[], &symbols);
-    let attributed_hunks = attribute_hunks(&file_diff.hunks, &symbol_changes, &[], &symbols);
-
-    FileOverlay {
-        path: path.clone(),
-        symbol_changes,
-        attributed_hunks,
-        conflicts: Vec::new(),
-        new_content: Some(new_content),
-    }
-}
-
-fn compute_deleted(file_diff: &FileDiff, source: &DiffSource, repo: Option<&Path>) -> FileOverlay {
-    let path = &file_diff.path;
-    let Ok(old_content) = get_old_content(path, file_diff.old_path.as_deref(), source, repo) else {
-        return FileOverlay {
-            path: path.clone(),
-            symbol_changes: Vec::new(),
-            attributed_hunks: Vec::new(),
-            conflicts: Vec::new(),
-            new_content: None,
-        };
-    };
-
-    let symbols = symbols_for_content(&old_content, path);
-    let symbol_changes = match_symbols(&symbols, &[]);
-    let attributed_hunks = attribute_hunks(&file_diff.hunks, &symbol_changes, &symbols, &[]);
-
-    FileOverlay {
-        path: path.clone(),
-        symbol_changes,
-        attributed_hunks,
-        conflicts: Vec::new(),
-        new_content: None,
-    }
-}
-
-fn compute_renamed(file_diff: &FileDiff, source: &DiffSource, repo: Option<&Path>) -> FileOverlay {
-    let path = &file_diff.path;
-    let Ok(old_content) = get_old_content(path, file_diff.old_path.as_deref(), source, repo) else {
-        return FileOverlay {
-            path: path.clone(),
-            symbol_changes: Vec::new(),
-            attributed_hunks: Vec::new(),
-            conflicts: Vec::new(),
-            new_content: None,
-        };
-    };
-    let Ok(new_content) = get_new_content(path, source, repo) else {
-        return FileOverlay {
-            path: path.clone(),
-            symbol_changes: Vec::new(),
-            attributed_hunks: Vec::new(),
-            conflicts: Vec::new(),
-            new_content: None,
-        };
-    };
-
-    let ft = detect_file_type(path);
-    let (symbol_changes, attributed_hunks) = if let FileType::Code(lang) = ft {
-        let old_entries = get_outline_entries(&old_content, lang);
-        let new_entries = get_outline_entries(&new_content, lang);
-        let old_syms = build_diff_symbols(&old_entries, &old_content, lang);
-        let new_syms = build_diff_symbols(&new_entries, &new_content, lang);
-        let changes = match_symbols(&old_syms, &new_syms);
-        let attributed = attribute_hunks(&file_diff.hunks, &changes, &old_syms, &new_syms);
-        (changes, attributed)
-    } else {
-        (Vec::new(), Vec::new())
-    };
-
-    FileOverlay {
-        path: path.clone(),
-        symbol_changes,
-        attributed_hunks,
-        conflicts: Vec::new(),
-        new_content: Some(new_content),
-    }
+fn innermost_owner(changes: &[SymbolChange], line: &DiffLine) -> Option<usize> {
+    changes
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            line.kind == DiffLineKind::Context || !matches!(c.change, ChangeType::Unchanged)
+        })
+        .filter_map(|(i, c)| {
+            let (start, end) = if line.kind == DiffLineKind::Removed {
+                c.old_span?
+            } else {
+                c.new_span?
+            };
+            (start <= line.line && line.line <= end).then_some((end - start, i))
+        })
+        .min()
+        .map(|(_, i)| i)
 }
 
 // ---------------------------------------------------------------------------
 // Content fetching helpers
 // ---------------------------------------------------------------------------
 
-/// Fetch the old-side content for a file diff.
-///
-/// Returns `Ok(content)` on success (including legitimately empty for new files).
-/// Returns `Err(reason)` when the git command OR a filesystem read fails — the caller should
-/// treat this as a signal that old-side content is unavailable and handle accordingly.
-fn get_old_content(
-    path: &Path,
-    old_path: Option<&Path>,
-    source: &DiffSource,
-    repo: Option<&Path>,
-) -> Result<String, String> {
-    let effective_path = old_path.unwrap_or(path);
-    let path_str = effective_path.to_string_lossy();
-
-    match source {
-        DiffSource::GitUncommitted | DiffSource::GitStaged => {
-            git_show(&format!("HEAD:{path_str}"), repo)
-        }
-        DiffSource::GitRef(r) => {
-            if let Some((left, _)) = r.split_once("..") {
-                git_show(&format!("{left}:{path_str}"), repo)
-            } else {
-                // `git diff HEAD~1` compares HEAD~1 (old) against HEAD (new).
-                // So old content is at the ref itself.
-                git_show(&format!("{r}:{path_str}"), repo)
-            }
-        }
-        DiffSource::Files(a, _) => {
-            std::fs::read_to_string(a).map_err(|e| format!("read {}: {e}", a.display()))
-        }
-        DiffSource::Patch(_) | DiffSource::Log(_) => Ok(String::new()),
-    }
+/// The old and new content of a file. An added file has no old side and a
+/// deleted file no new side; both read as empty without asking git.
+fn file_contents(
+    file_diff: &FileDiff,
+    sides: &Sides,
+    repo: &Path,
+) -> Result<(String, String), String> {
+    let old = if file_diff.status == FileStatus::Added {
+        String::new()
+    } else {
+        let old_path = file_diff.old_path.as_deref().unwrap_or(&file_diff.path);
+        read_side(&sides.old, old_path, repo)?
+    };
+    let new = if file_diff.status == FileStatus::Deleted {
+        String::new()
+    } else {
+        read_side(&sides.new, &file_diff.path, repo)?
+    };
+    Ok((old, new))
 }
 
-/// Where the "new" side of a `GitRef` diff reads its content from.
-enum GitRefNewSide {
-    /// A range ref (`a..b`): the committed blob at the right side, via `git show`.
-    Committed(String),
-    /// A bare ref: `git diff <ref>` compares against the working tree on disk.
-    WorkingTree,
-}
-
-/// Decide how a `GitRef`'s new-side content is sourced.
-///
-/// A range ref (`a..b`) reads the committed blob at `b` via `git show b:<path>`;
-/// a bare ref reads the working tree, because `git diff <ref>` compares `<ref>`
-/// against the working tree rather than against `HEAD`.
-fn resolve_git_ref_new_side(reff: &str, path_str: &str) -> GitRefNewSide {
-    match reff.split_once("..") {
-        Some((_, right)) => GitRefNewSide::Committed(format!("{right}:{path_str}")),
-        None => GitRefNewSide::WorkingTree,
-    }
-}
-fn get_new_content(
-    path: &Path,
-    source: &DiffSource,
-    repo: Option<&Path>,
-) -> Result<String, String> {
+/// Read the file the patch names `path` from one side of a diff. Git runs
+/// in `repo` and names a file from there: from the repository top, or for
+/// a file pair from the side's own root.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the structural diff reads strictly until #312"
+)]
+fn read_side(side: &Side, path: &Path, repo: &Path) -> Result<String, String> {
     let path_str = path.to_string_lossy();
-
-    match source {
-        DiffSource::GitUncommitted => {
-            let disk = on_disk(repo, path);
-            std::fs::read_to_string(&disk).map_err(|e| format!("read {}: {e}", disk.display()))
-        }
-        DiffSource::GitStaged => git_show(&format!(":{path_str}"), repo),
-        DiffSource::GitRef(r) => match resolve_git_ref_new_side(r, &path_str) {
-            GitRefNewSide::Committed(spec) => git_show(&spec, repo),
-            GitRefNewSide::WorkingTree => {
-                let disk = on_disk(repo, path);
-                std::fs::read_to_string(&disk).map_err(|e| format!("read {}: {e}", disk.display()))
-            }
-        },
-        DiffSource::Files(_, b) => {
-            std::fs::read_to_string(b).map_err(|e| format!("read {}: {e}", b.display()))
-        }
-        DiffSource::Patch(_) | DiffSource::Log(_) => Ok(String::new()),
+    let read = |file: &Path| {
+        tilth_core::source::read_to_string(&repo.join(file))
+            .map_err(|e| format!("cannot read {}: {e}", file.display()))
+    };
+    match side {
+        Side::Rev(rev) => git_show(&format!("{rev}:{path_str}"), repo).map_err(|e| e.to_string()),
+        Side::Index => git_show(&format!(":{path_str}"), repo).map_err(|e| e.to_string()),
+        Side::WorkingTree => read(path),
+        Side::File(root) => read(&file_under(root, path).ok_or_else(|| {
+            format!(
+                "cannot read {}: the patch names it outside {}",
+                path.display(),
+                root.display()
+            )
+        })?),
+        Side::Unavailable => Ok(String::new()),
     }
 }
 
-/// Working-tree location of a repo-relative diff path. Git emits paths
-/// relative to the repo top-level; when the diff is anchored to a `repo`
-/// other than the process cwd they must be joined under it before any
-/// filesystem access.
-fn on_disk(repo: Option<&Path>, path: &Path) -> PathBuf {
-    match repo {
-        Some(r) => r.join(path),
-        None => path.to_path_buf(),
+/// The file the patch names `path` in one side of a file pair, whose root
+/// is a file or a directory. Git names it as the root followed by its path
+/// inside, and drops an absolute root's leading `/`. A root that is a file
+/// is the file itself.
+fn file_under(root: &Path, path: &Path) -> Option<PathBuf> {
+    fn unrooted(p: &Path) -> &Path {
+        p.strip_prefix("/").unwrap_or(p)
     }
-}
-
-fn git_show(spec: &str, repo: Option<&Path>) -> Result<String, String> {
-    let mut cmd = Command::new("git");
-    if let Some(dir) = repo {
-        cmd.current_dir(dir);
-    }
-    let output = cmd
-        .args(["-c", "core.quotePath=false", "show", spec])
-        .output()
-        .map_err(|e| format!("git show failed: {e}"))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let inside = unrooted(path).strip_prefix(unrooted(root)).ok()?;
+    Some(if inside.as_os_str().is_empty() {
+        root.to_path_buf()
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(format!("git show {spec}: {}", stderr.trim()))
-    }
+        root.join(inside)
+    })
 }
 
-// ---------------------------------------------------------------------------
-// Hunk-to-function attribution
-// ---------------------------------------------------------------------------
-
-/// Attribute every patch line once, using the old outline for removals and
-/// the new outline for additions/context. Nested declarations belong to the
-/// smallest enclosing symbol; lines outside declarations remain visible.
-fn attribute_hunks(
-    hunks: &[super::Hunk],
-    changes: &[SymbolChange],
-    old: &[super::DiffSymbol],
-    new: &[super::DiffSymbol],
-) -> Vec<(String, Vec<DiffLine>)> {
-    let mut result: Vec<(String, Vec<DiffLine>)> = Vec::new();
-    for hunk in hunks {
-        let mut old_line = hunk.old_start;
-        let mut new_line = hunk.new_start;
-        for line in &hunk.lines {
-            let removed = matches!(line.kind, DiffLineKind::Removed);
-            let (symbols, number) = if removed {
-                (old, old_line)
-            } else {
-                (new, new_line)
-            };
-            let symbol = symbols
-                .iter()
-                .filter(|s| s.entry.start_line <= number && number <= s.entry.end_line)
-                .min_by_key(|s| {
-                    (
-                        s.entry.end_line - s.entry.start_line,
-                        std::cmp::Reverse(s.entry.start_line),
-                    )
-                });
-            let name = symbol.and_then(|s| {
-                let name = super::matching::symbol_name(s);
-                changes.iter().find(|c| {
-                    c.kind == s.identity.kind && if removed {
-                        c.old_line == Some(s.entry.start_line) && (c.name == name || matches!(&c.change,
-                            ChangeType::Renamed { old_name } | ChangeType::RenamedAndMoved { old_name, .. }
-                                if old_name == &name))
-                    } else {
-                        c.line == s.entry.start_line && c.name == name
-                            && !matches!(c.change, ChangeType::Deleted)
-                    }
-                }).map(super::symbol_key)
-            }).unwrap_or_else(|| "<top-level>".to_string());
-            let index = result
-                .iter()
-                .position(|(key, _)| key == &name)
-                .unwrap_or_else(|| {
-                    result.push((name, Vec::new()));
-                    result.len() - 1
-                });
-            result[index].1.push(DiffLine {
-                line: Some(if removed { old_line } else { new_line }),
-                kind: line.kind,
-                content: line.content.clone(),
-            });
-            if !matches!(line.kind, DiffLineKind::Added) {
-                old_line += 1;
-            }
-            if !removed {
-                new_line += 1;
-            }
-        }
-    }
-    result
-}
-
-fn symbols_for_content(content: &str, path: &Path) -> Vec<super::DiffSymbol> {
-    if let FileType::Code(lang) = detect_file_type(path) {
-        build_diff_symbols(&get_outline_entries(content, lang), content, lang)
-    } else {
-        Vec::new()
-    }
+/// The content `spec` (`<rev>:<path>`, or `:<path>` for the index) names.
+pub(super) fn git_show(spec: &str, repo: &Path) -> Result<String, GitError> {
+    Git::new(repo, "show").revision(spec).run()
 }
 
 // ---------------------------------------------------------------------------
@@ -585,9 +398,10 @@ fn find_enclosing_function(entries: &[OutlineEntry], line: u32) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diff::{resolve_sides, DiffSource};
 
     #[test]
-    fn bare_git_ref_new_content_reads_working_tree() {
+    fn working_tree_side_reads_the_file_on_disk() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("sample.rs");
         std::fs::write(&file, "fn worktree_only() {}\n").unwrap();
@@ -595,73 +409,128 @@ mod tests {
         // A single ref (no `..`) diffs against the working tree, so the new
         // content must come from the file on disk — not `git show HEAD:<path>`,
         // which would return empty here and silently mis-attribute the diff.
-        let content = get_new_content(&file, &DiffSource::GitRef("HEAD".to_string()), None)
-            .expect("working-tree read must succeed");
-        assert!(
-            content.contains("worktree_only"),
-            "bare GitRef new content must be the working tree, got {content:?}"
+        let content = read_side(&Side::WorkingTree, &file, dir.path()).expect("working-tree read");
+        assert!(content.contains("worktree_only"), "{content:?}");
+    }
+
+    #[test]
+    fn revision_ranges_pick_both_sides() {
+        // None of these ranges runs git, so the repository is never entered.
+        let repo = Path::new("/nonexistent");
+        let sides = |r: &str| resolve_sides(&DiffSource::GitRef(r.to_string()), repo).unwrap();
+        // A bare ref compares that ref with the working tree.
+        assert_eq!(
+            sides("HEAD~1"),
+            Sides {
+                old: Side::Rev("HEAD~1".into()),
+                new: Side::WorkingTree
+            }
         );
-
-        // Lock the routing decision too: a bare ref must take the working-tree branch.
-        match resolve_git_ref_new_side("HEAD", "src/lib.rs") {
-            GitRefNewSide::WorkingTree => {}
-            GitRefNewSide::Committed(spec) => {
-                panic!("bare ref must read the working tree, not `git show {spec}`")
+        // A range reads the committed blob at its right end, not the working
+        // tree; an empty end means HEAD.
+        assert_eq!(
+            sides("HEAD..feature"),
+            Sides {
+                old: Side::Rev("HEAD".into()),
+                new: Side::Rev("feature".into())
             }
-        }
+        );
+        assert_eq!(
+            sides("main.."),
+            Sides {
+                old: Side::Rev("main".into()),
+                new: Side::Rev("HEAD".into())
+            }
+        );
     }
 
     #[test]
-    fn range_git_ref_new_content_reads_committed_blob() {
-        // Dual-path lock: a RANGE ref (`a..b`) must read the committed blob at the
-        // right side via `git show b:<path>`, NOT the working tree. Without this a
-        // regression collapsing both branches into the working-tree read would pass
-        // the bare-ref test above while silently breaking range diffs.
-        match resolve_git_ref_new_side("HEAD..feature", "src/lib.rs") {
-            GitRefNewSide::Committed(spec) => {
-                assert_eq!(spec, "feature:src/lib.rs", "wrong git show spec");
-            }
-            GitRefNewSide::WorkingTree => {
-                panic!("range ref must read the committed blob, not the working tree")
-            }
-        }
-    }
-
-    #[test]
-    fn git_show_error_skips_symbol_analysis() {
-        // When get_old_content returns Err, compute_modified must return an
-        // empty overlay rather than a confidently-wrong all-Added result.
-        // Simulate with Files source pointing at a missing old-side file.
+    fn unreadable_side_skips_symbol_analysis_but_keeps_lines() {
+        // When one side cannot be read, matching would report every symbol
+        // of the other side as added or deleted. The overlay has no symbols
+        // instead and says why, and the patch lines stay visible.
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("foo.rs");
         std::fs::write(&file, "fn new_fn() {}\n").unwrap();
-
         let missing = dir.path().join("does_not_exist.rs");
-        let result = get_old_content(
-            &file,
-            None,
-            &DiffSource::Files(missing.clone(), file.clone()),
-            None,
-        );
-        assert!(result.is_err(), "missing file path must yield Err, got Ok");
-
-        // Confirm that compute_modified skips symbol analysis when old side is unavailable.
+        let sides = Sides {
+            old: Side::File(missing.clone()),
+            new: Side::File(file.clone()),
+        };
         let file_diff = FileDiff {
-            path: file.clone(),
-            old_path: None,
+            path: file,
+            old_path: Some(missing.clone()),
             status: FileStatus::Modified,
-            hunks: Vec::new(),
+            hunks: vec![Hunk {
+                old_start: 1,
+                old_count: 1,
+                new_start: 1,
+                new_count: 1,
+                lines: vec![
+                    DiffLine {
+                        kind: DiffLineKind::Removed,
+                        line: 1,
+                        content: "fn old_fn() {}".into(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Added,
+                        line: 1,
+                        content: "fn new_fn() {}".into(),
+                    },
+                ],
+            }],
             is_generated: false,
             is_binary: false,
         };
-        let overlay = compute_modified(
-            &file_diff,
-            &DiffSource::Files(missing.clone(), file.clone()),
-            None,
-        );
+        let overlay = compute_overlay(&file_diff, &sides, dir.path());
+        assert!(overlay.symbol_changes.is_empty(), "{overlay:?}");
+        let error = overlay.read_error.as_deref().unwrap_or_default();
         assert!(
-            overlay.symbol_changes.is_empty(),
-            "overlay must be empty when old side is unavailable"
+            error.starts_with(&format!("cannot read {}: ", missing.display())),
+            "{overlay:?}"
+        );
+        assert_eq!(overlay.other_lines.len(), 2, "{overlay:?}");
+        assert_eq!((overlay.added, overlay.removed), (1, 1));
+    }
+
+    #[test]
+    fn count_changed_lines_skips_context() {
+        let line = |kind| DiffLine {
+            kind,
+            line: 1,
+            content: String::new(),
+        };
+        let hunk = |lines| Hunk {
+            old_start: 1,
+            old_count: 1,
+            new_start: 1,
+            new_count: 1,
+            lines,
+        };
+        let hunks = vec![
+            hunk(vec![
+                line(DiffLineKind::Added),
+                line(DiffLineKind::Added),
+                line(DiffLineKind::Removed),
+                line(DiffLineKind::Context),
+            ]),
+            hunk(vec![line(DiffLineKind::Removed)]),
+        ];
+        assert_eq!(count_changed_lines(&hunks), (2, 2));
+    }
+
+    /// Each side of a diff is parsed in its own language. A header that
+    /// loses its C++ was parsed as C on both sides, so its old class read as
+    /// a garbled function and was reported under the wrong kind.
+    #[test]
+    fn each_side_is_parsed_in_its_own_language() {
+        let old = "#pragma once\nclass Shape {\n public:\n  int area() { return 0; }\n};\n";
+        let new = "#pragma once\nstruct shape { int sides; };\nint area(struct shape *s);\n";
+        let changes = symbol_changes(Path::new("shape.h"), Path::new("shape.h"), old, new);
+        let shape = changes.iter().find(|c| c.name == "Shape").expect("Shape");
+        assert!(
+            shape.kind == OutlineKind::Class && matches!(shape.change, ChangeType::Deleted),
+            "{changes:#?}"
         );
     }
 }

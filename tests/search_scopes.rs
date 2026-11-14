@@ -3,6 +3,10 @@ use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn fixture() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir_all(root.path().join("src/nested")).unwrap();
@@ -17,6 +21,10 @@ fn fixture() -> tempfile::TempDir {
     root
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn cli(root: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_tilth"))
         .current_dir(root)
@@ -24,6 +32,14 @@ fn cli(root: &std::path::Path, args: &[&str]) -> std::process::Output {
         .output()
         .unwrap()
 }
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn stdout(output: std::process::Output) -> String {
     assert!(
         output.status.success(),
@@ -32,6 +48,18 @@ fn stdout(output: std::process::Output) -> String {
     );
     String::from_utf8(output.stdout).unwrap()
 }
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "by design: this boundary consumes its input consistently with sibling request helpers"
+)]
 fn mcp(root: &std::path::Path, arguments: Value) -> Value {
     let mut child = Command::new(env!("CARGO_BIN_EXE_tilth"))
         .current_dir(root)
@@ -111,6 +139,10 @@ fn qualified_query_globs_match_only_the_selected_file() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn file_scope_and_additional_glob_intersect() {
     let root = fixture();
     for filter in ["*.rs", "alpha.rs", "!*.py"] {
@@ -205,10 +237,14 @@ fn glob_scopes_are_stable_deduplicated_and_do_not_widen() {
         .unwrap()
         .contains("[definition]"));
     let missing = cli(root.path(), &["needle", "--scope", "src/missing*.rs"]);
-    assert_eq!(missing.status.code(), Some(2));
+    assert_eq!(missing.status.code(), Some(3));
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn missing_filename_suggestions_are_ranked_thresholded_and_budgeted() {
     let root = fixture();
     for path in ["src/alph.rs", "alph.rs"] {
@@ -216,7 +252,7 @@ fn missing_filename_suggestions_are_ranked_thresholded_and_budgeted() {
             fs::write(root.path().join("alpha.rs"), "fn needle() {}\n").unwrap();
         }
         let output = cli(root.path(), &["needle", "--scope", path, "--budget", "100"]);
-        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.status.code(), Some(3));
         let error = String::from_utf8(output.stderr).unwrap();
         assert!(error.contains("alpha.rs"), "{error}");
         assert!(!error.contains("beta.rs"), "{error}");
@@ -280,6 +316,10 @@ fn glob_scopes_honor_ignore_rules() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn recursive_globs_and_explicit_files_respect_gitignore_setting() {
     let root = fixture();
     fs::write(root.path().join(".gitignore"), "src/beta.rs\n").unwrap();
@@ -319,6 +359,10 @@ fn symlink_file_scope_searches_target_only() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn related_missing_file_is_suggested_without_searching_it() {
     let root = fixture();
     fs::write(root.path().join("src/wal.lisp"), "(defun needle () nil)\n").unwrap();
@@ -333,7 +377,7 @@ fn related_missing_file_is_suggested_without_searching_it() {
             "100",
         ],
     );
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(3));
     let text = String::from_utf8(output.stderr).unwrap();
     assert!(
         text.contains("files (lower confidence)") && text.contains("wal.lisp"),

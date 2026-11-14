@@ -142,6 +142,10 @@ fn read_identity(args: &Value, edit: bool, mcp: bool) -> Result<Value, String> {
     Ok(Value::Object(identity))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn render_read(
     args: &Value,
     cache: &OutlineCache,
@@ -210,11 +214,7 @@ fn render_read(
         // Aggregate deadline for batch reads: 60s default, override with TILTH_BATCH_TIMEOUT
         // Note: deadline is checked between files, so a single massive file could still
         // exceed it. The per-request timeout (handle_tool_call) catches that case.
-        let batch_timeout = std::env::var("TILTH_BATCH_TIMEOUT")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(60);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(batch_timeout);
+        let deadline = std::time::Instant::now() + crate::config::Config::current().batch_timeout;
 
         let mut results = Vec::with_capacity(paths_arr.len());
         for (i, p) in paths_arr.iter().enumerate() {
@@ -374,13 +374,9 @@ fn render_read(
     if section.is_none() && crate::read::would_outline(&path) {
         let related = crate::read::imports::resolve_related_files(&path);
         if !related.is_empty() {
-            output.push_str("\n\n> Related: ");
-            for (i, p) in related.iter().enumerate() {
-                if i > 0 {
-                    output.push_str(", ");
-                }
-                let _ = write!(output, "{}", p.display());
-            }
+            output.push_str(&crate::read::related_hint(
+                related.iter().map(std::path::PathBuf::as_path),
+            ));
         }
     }
 
@@ -401,7 +397,7 @@ fn read_signature_file_page(
     page: Option<crate::listing::Page>,
     mcp: bool,
 ) -> Result<(String, u32), TilthError> {
-    let content = crate::read::source::text(path).map_err(|e| match e.kind() {
+    let content = crate::read::source::physical_text(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => TilthError::NotFound {
             path: path.to_path_buf(),
             suggestion: None,
@@ -415,8 +411,15 @@ fn read_signature_file_page(
         },
     })?;
     let line_count = u32::try_from(content.lines().count()).unwrap_or(u32::MAX);
+    if content.is_empty() || crate::lang::detection::is_binary(content.as_bytes()) {
+        return Ok((
+            crate::read::read_file(path, None, false, cache, false)?,
+            line_count,
+        ));
+    }
 
-    let FileType::Code(lang) = detect_file_type(path) else {
+    let FileType::Code(lang) = tilth_core::lang::detect_file_type_with_content(path, &content)
+    else {
         let body = if let Some(page) = page {
             crate::read::read_file_page(path, false, cache, false, page, mcp)?
         } else {
@@ -525,7 +528,7 @@ fn read_page_view(
 // call. Wiring a structured cache is a separate change. The param is still used by
 // the non-code fallback (read_file), so it keeps its real name.
 fn read_stripped_file(path: &Path, cache: &OutlineCache) -> Result<(String, u32, u32), TilthError> {
-    let content = crate::read::source::text(path).map_err(|e| match e.kind() {
+    let content = crate::read::source::physical_text(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => TilthError::NotFound {
             path: path.to_path_buf(),
             suggestion: None,
@@ -540,7 +543,10 @@ fn read_stripped_file(path: &Path, cache: &OutlineCache) -> Result<(String, u32,
     })?;
     let total_lines = u32::try_from(content.lines().count()).unwrap_or(u32::MAX);
 
-    if !matches!(detect_file_type(path), FileType::Code(_)) {
+    if content.is_empty()
+        || crate::lang::detection::is_binary(content.as_bytes())
+        || !matches!(detect_file_type(path), FileType::Code(_))
+    {
         let body = crate::read::read_file(path, None, false, cache, false)?;
         return Ok((body, total_lines, 0));
     }

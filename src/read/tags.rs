@@ -104,6 +104,10 @@ fn validate(tag: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "by design: JSON values serialize and an in-memory Cursor cannot fail to read"
+)]
 pub(crate) fn encode(identity: &Value, view: &str) -> String {
     let identity = serde_json::to_vec(identity).expect("JSON identity serializes");
     let mut bytes = b"tilth/read-view/r1\0".to_vec();

@@ -195,6 +195,10 @@ fn local_class<'a>(
     }
     None
 }
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn exported_class<'a>(
     sources: &'a Sources,
     index: &Index,
@@ -510,6 +514,10 @@ pub(super) fn resolve_member(
 
 /// Trace identities for deferred callable bodies absent from the public outline.
 /// Exact expression spans keep registration/initialization separate from execution.
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 pub(super) fn declarations(
     path: &Path,
     parsed: &Arc<ParsedFile>,
@@ -617,6 +625,7 @@ pub(super) fn declarations(
             path: path.to_owned(),
             qualified,
             entry: crate::types::OutlineEntry {
+                local_name: None,
                 kind: crate::types::OutlineKind::Function,
                 name,
                 start_line: line,

@@ -111,15 +111,6 @@ pub(crate) fn with_gitignore_override<T>(value: Option<bool>, f: impl FnOnce() -
     f()
 }
 
-fn gitignore_from_env() -> Option<bool> {
-    std::env::var("TILTH_RESPECT_GITIGNORE").ok().map(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
-
 pub(crate) fn gitignore_config() -> (bool, &'static str) {
     if let Some(value) = CALL_GITIGNORE_OVERRIDE.with(std::cell::Cell::get) {
         return (value, "call");
@@ -128,7 +119,10 @@ pub(crate) fn gitignore_config() -> (bool, &'static str) {
     match GITIGNORE_OVERRIDE.load(Ordering::Relaxed) {
         GITIGNORE_OVERRIDE_DISABLED => (false, "runtime"),
         GITIGNORE_OVERRIDE_ENABLED => (true, "runtime"),
-        _ => gitignore_from_env().map_or((true, "default"), |enabled| (enabled, "environment")),
+        _ => (
+            crate::config::Config::current().walk.respect_gitignore,
+            "startup",
+        ),
     }
 }
 
@@ -146,20 +140,13 @@ pub(crate) fn base_walk_builder(scope: &Path) -> WalkBuilder {
 }
 
 fn base_walk_builder_with_gitignore(scope: &Path, respect_gitignore: bool) -> WalkBuilder {
-    let mut builder = WalkBuilder::new(scope);
-    builder
-        .follow_links(true)
-        .same_file_system(true) // Stop at mount boundaries (NFS, external volumes).
-        .hidden(false)
-        .git_ignore(respect_gitignore)
-        .git_global(respect_gitignore)
-        .git_exclude(respect_gitignore)
-        .ignore(respect_gitignore)
-        .require_git(!respect_gitignore)
-        .parents(true)
-        .add_custom_ignore_filename(".tilthignore")
-        .filter_entry(include_entry);
-    builder
+    tilth_core::search::walk::base_walk_builder(
+        scope,
+        tilth_core::WalkConfig {
+            respect_gitignore,
+            ..crate::config::Config::current().walk
+        },
+    )
 }
 
 pub(crate) fn include_entry(entry: &ignore::DirEntry) -> bool {
@@ -187,19 +174,17 @@ pub(crate) fn walker(scope: &Path, glob: Option<&str>) -> Result<ignore::WalkPar
             source,
         })?;
     }
-    let threads = std::env::var("TILTH_THREADS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(2, 6))
-        });
+    let threads = crate::config::Config::current()
+        .walk
+        .threads
+        .map_or(0, std::num::NonZeroUsize::get);
 
     let respect_gitignore = gitignore_config().0;
     // Walk the parent for file scopes so explicit-root ignore bypasses cannot
     // defeat the additional glob filter. The predicate keeps only that file.
     let selected_file = metadata.is_file().then(|| scope.to_path_buf());
     let walk_root = if metadata.is_file() {
-        scope.parent().unwrap_or(Path::new("."))
+        scope.parent().unwrap_or_else(|| Path::new("."))
     } else {
         scope
     };
@@ -258,20 +243,21 @@ fn parse_pattern(query: &str) -> (&str, bool) {
 
 /// Get `file_lines` estimate and mtime from metadata. One `stat()` per file.
 pub(crate) fn file_metadata(path: &Path) -> (u32, SystemTime) {
-    match std::fs::metadata(path) {
-        Ok(meta) => {
-            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            let est_lines = (meta.len() / 40).max(1) as u32;
-            (est_lines, mtime)
-        }
-        Err(_) => (0, SystemTime::UNIX_EPOCH),
-    }
+    std::fs::metadata(path).map_or((0, SystemTime::UNIX_EPOCH), |meta| {
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let est_lines = (meta.len() / 40).max(1) as u32;
+        (est_lines, mtime)
+    })
 }
 
 /// Dispatch search by query type. `full` is the caller's `--full`, with the
 /// same meaning here and in the five siblings below: it raises both the match
 /// cap and the walker's early-quit thresholds, so the reported totals move as
 /// well as the number of matches shown.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
 pub fn search_symbol_expanded(
     query: &str,
     scope: &Path,
@@ -288,6 +274,10 @@ pub fn search_symbol_expanded(
     format_search_result(&result, cache, Some(session), bloom, expand, budget)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
 pub fn search_multi_symbol_expanded(
     queries: &[&str],
     scope: &Path,
@@ -383,6 +373,10 @@ pub fn search_multi_symbol_expanded(
     Ok(sections.join("\n\n---\n"))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
 pub fn search_content_expanded(
     query: &str,
     scope: &Path,
@@ -483,6 +477,10 @@ pub fn format_raw_result_scopes(
     format_search_result_scopes(result, scopes, cache, None, &bloom, 0, None)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
 pub fn search_symbol_scopes_expanded(
     query: &str,
     scopes: &[PathBuf],
@@ -499,6 +497,10 @@ pub fn search_symbol_scopes_expanded(
     format_search_result_scopes(&result, scopes, cache, Some(session), bloom, expand, budget)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
 pub fn search_multi_symbol_scopes_expanded(
     queries: &[&str],
     scopes: &[PathBuf],
@@ -518,6 +520,10 @@ pub fn search_multi_symbol_scopes_expanded(
     format_multi_symbol_scope_results(&results, scopes, cache, session, bloom, expand, budget)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn format_multi_symbol_scope_results(
     results: &[SearchResult],
     scopes: &[PathBuf],
@@ -671,14 +677,26 @@ fn one_root_multi_symbol_header(result: &SearchResult) -> String {
         crate::types::CountEstimate::Observed { .. }
     ) {
         header = header.replacen(
-            &format!("{} matches", result.total_found),
-            &format!("at least {} matches", result.total_found),
+            &format!(
+                "{} {}",
+                result.total_found,
+                format::noun(result.total_found, "match", "matches")
+            ),
+            &format!(
+                "at least {} {}",
+                result.total_found,
+                format::noun(result.total_found, "match", "matches")
+            ),
             1,
         );
     }
     header
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
 pub fn search_content_scopes_expanded(
     query: &str,
     scopes: &[PathBuf],
@@ -703,6 +721,10 @@ pub fn search_content_scopes_expanded(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
 pub fn search_regex_scopes_expanded(
     pattern: &str,
     scopes: &[PathBuf],
@@ -807,6 +829,10 @@ fn hidden_beyond_facets(result: &SearchResult) -> usize {
 /// Format match entries with optional expansion.
 /// Groups consecutive usage matches in the same enclosing function to reduce token noise.
 /// Shared expand state enables cross-query dedup in multi-symbol search.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
 fn format_matches(
     matches: &[Match],
     scope: &Path,
@@ -990,6 +1016,14 @@ fn boost_query(m: &Match) -> Option<&str> {
 }
 
 /// Format a single match entry (unchanged from original behavior).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn format_single_match(
     m: &Match,
     scope: &Path,
@@ -1050,7 +1084,7 @@ fn format_single_match(
     // the existing outline / single-line preview branches.
     if m.is_definition && m.def_weight == 30 {
         if let Some((heading_line_1, section_end_1)) = m.def_range {
-            if let Ok(content) = fs::read_to_string(&m.path) {
+            if let Ok(content) = crate::read::source::text(&m.path) {
                 let lines: Vec<&str> = content.lines().collect();
                 // def_range is `(heading_line, section_end)` in 1-indexed
                 // inclusive form (see `find_defs_markdown_buf`). The body
@@ -1165,25 +1199,36 @@ fn format_single_match(
 
                     if m.is_definition && m.def_range.is_some() {
                         if let crate::types::FileType::Code(lang) = file_type {
-                            let callee_names =
-                                callees::extract_callee_names(&content, lang, m.def_range);
+                            let callee_names = tilth_core::search::callees::extract_callee_names(
+                                &content,
+                                lang,
+                                m.def_range,
+                            );
                             if !callee_names.is_empty() {
-                                let mut nodes = callees::resolve_callees_transitive(
+                                let first_hop = tilth_core::search::callees::resolve_callees(
                                     &callee_names,
                                     &m.path,
                                     &content,
                                     bloom,
-                                    2,
-                                    15,
                                 );
-
-                                if let Some(ref name) = m.def_name {
-                                    nodes.retain(|n| n.callee.name != *name);
+                                let mut shown: Vec<_> = first_hop
+                                    .iter()
+                                    .filter(|c| m.def_name.as_ref() != Some(&c.name))
+                                    .cloned()
+                                    .collect();
+                                let total = shown.len();
+                                if total > CALLS_SHOWN {
+                                    shown.sort_by_key(|c| i32::from(c.file == m.path));
+                                    shown.truncate(CALLS_SHOWN);
                                 }
-                                if nodes.len() > 8 {
-                                    nodes.sort_by_key(|n| i32::from(n.callee.file == m.path));
-                                    nodes.truncate(8);
-                                }
+                                // The second hop only under the callees shown,
+                                // so a hidden one spends none of the budget.
+                                let nodes = tilth_core::search::callees::resolve_second_hops(
+                                    shown,
+                                    &first_hop,
+                                    bloom,
+                                    CHILDREN_SHOWN,
+                                );
 
                                 if !nodes.is_empty() {
                                     out.push_str("\n\n-- calls --");
@@ -1213,6 +1258,14 @@ fn format_single_match(
                                                 let _ = write!(out, "  {sig}");
                                             }
                                         }
+                                        if let Some(more) =
+                                            format::and_more(n.children_found, n.children.len())
+                                        {
+                                            let _ = write!(out, "\n    ... {more}");
+                                        }
+                                    }
+                                    if let Some(more) = format::and_more(total, CALLS_SHOWN) {
+                                        let _ = write!(out, "\n  ... {more}");
                                     }
                                 }
                             }
@@ -1237,7 +1290,7 @@ fn format_single_match(
                                             siblings::resolve_siblings(&filtered, &parent.children);
                                         if !resolved.is_empty() {
                                             out.push_str("\n\n-- siblings --");
-                                            for s in &resolved {
+                                            for s in resolved.iter().take(SIBLINGS_SHOWN) {
                                                 let _ = write!(
                                                     out,
                                                     "\n  {}  {}:{}-{}  {}",
@@ -1247,6 +1300,11 @@ fn format_single_match(
                                                     s.end_line,
                                                     s.signature,
                                                 );
+                                            }
+                                            if let Some(more) =
+                                                format::and_more(resolved.len(), SIBLINGS_SHOWN)
+                                            {
+                                                let _ = write!(out, "\n  ... {more}");
                                             }
                                         }
                                     }
@@ -1342,13 +1400,7 @@ fn find_basename_fallback(scope: &Path, query_lower: &str) -> Option<PathBuf> {
     let mut candidate: Option<PathBuf> = None;
     let mut best_priority: u8 = 0;
 
-    let walker = ignore::WalkBuilder::new(scope)
-        .follow_links(true)
-        .same_file_system(true) // Stop at mount boundaries (NFS, external volumes).
-        .hidden(true)
-        .git_ignore(true)
-        .max_depth(Some(6))
-        .build();
+    let walker = base_walk_builder(scope).max_depth(Some(6)).build();
 
     for entry in walker.flatten() {
         let path = entry.path();
@@ -1395,20 +1447,14 @@ fn basename_file_outline(
         .or_else(|| find_basename_fallback(scope, &query_lower))?;
 
     // Read file and generate outline
-    let content = std::fs::read_to_string(&matched_path).ok()?;
+    let content = crate::read::source::text(&matched_path).ok()?;
     let file_type = crate::lang::detect_file_type(&matched_path);
     let mtime = std::fs::metadata(&matched_path)
         .and_then(|m| m.modified())
         .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
 
     let outline = cache.get_or_compute(&matched_path, mtime, || {
-        crate::read::outline::generate(
-            &matched_path,
-            file_type,
-            &content,
-            content.as_bytes(),
-            false,
-        )
+        crate::read::outline::generate(&matched_path, file_type, &content, false)
     });
 
     if outline.trim().is_empty() {
@@ -1455,6 +1501,14 @@ fn format_search_result_scopes(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn format_search_result_impl(
     result: &SearchResult,
     searched_scopes: Option<&[PathBuf]>,
@@ -1483,12 +1537,21 @@ fn format_search_result_impl(
         crate::types::CountEstimate::Observed { .. }
     ) {
         header = header.replacen(
-            &format!("{} matches", result.total_found),
-            &format!("at least {} matches", result.total_found),
+            &format!(
+                "{} {}",
+                result.total_found,
+                format::noun(result.total_found, "match", "matches")
+            ),
+            &format!(
+                "at least {} {}",
+                result.total_found,
+                format::noun(result.total_found, "match", "matches")
+            ),
             1,
         );
     }
     let mut out = header;
+    out.push_str(&skipped_large_note(result));
     if !result.scope_errors.is_empty() {
         out.push_str("\n\n## Scope errors");
         for failure in &result.scope_errors {
@@ -1752,7 +1815,7 @@ fn format_search_result_impl(
 /// For definitions: use tree-sitter node range (`def_range`).
 /// For usages: ±10 lines around the match.
 fn expand_match(m: &Match, scope: &Path) -> Option<(String, String)> {
-    let content = fs::read_to_string(&m.path).ok()?;
+    let content = crate::read::source::text(&m.path).ok()?;
     let lines: Vec<&str> = content.lines().collect();
     let total = lines.len() as u32;
 
@@ -1761,7 +1824,7 @@ fn expand_match(m: &Match, scope: &Path) -> Option<(String, String)> {
     } else {
         let (s, e) = m
             .def_range
-            .unwrap_or((m.line.saturating_sub(10), m.line.saturating_add(10)));
+            .unwrap_or_else(|| (m.line.saturating_sub(10), m.line.saturating_add(10)));
         (s.max(1), e.min(total))
     };
 
@@ -1874,9 +1937,8 @@ fn get_outline_str(path: &std::path::Path, cache: &OutlineCache) -> Option<std::
         return None;
     }
     Some(cache.get_or_compute(path, mtime, || {
-        let content = std::fs::read_to_string(path).unwrap_or_default();
-        let buf = content.as_bytes();
-        read::outline::generate(path, file_type, &content, buf, false)
+        let content = crate::read::source::text(path).unwrap_or_default();
+        read::outline::generate(path, file_type, &content, false)
     }))
 }
 
@@ -1963,7 +2025,7 @@ fn markdown_enclosing_scope(path: &std::path::Path, match_line: u32) -> Option<S
     if match_line == 0 {
         return None;
     }
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = crate::read::source::text(path).ok()?;
     let tree = crate::lang::outline::parse_markdown(&content)?;
     let lines: Vec<&str> = content.lines().collect();
     let mut best: Option<(tree_sitter::Node, u32)> = None;
@@ -2044,6 +2106,10 @@ fn extract_line_range(line: &str) -> Option<(u32, u32)> {
 }
 
 /// Format glob search results (file list with previews).
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "by design: preserve the shared fallible rendering interface used by callers"
+)]
 fn format_glob_result(result: &glob::GlobResult, scope: &Path) -> Result<String, TilthError> {
     let header = format!(
         "# Glob: \"{}\" in {} — {} files",
@@ -2260,6 +2326,123 @@ pub(crate) fn search_glob_page(
     Ok(output)
 }
 
+pub(crate) fn skipped_files_note(skipped: &[PathBuf], held: &str, scope: &Path) -> Option<String> {
+    const SHOWN: usize = 5;
+    if skipped.is_empty() {
+        return None;
+    }
+    let files = format::capped_list(skipped.iter().map(|p| rel(p, scope)), SHOWN);
+    let (count, contains, was) = match skipped.len() {
+        1 => ("1 file".to_string(), "contains", "was"),
+        n => (format!("{n} files"), "contain", "were"),
+    };
+    Some(format!(
+        "{count} over {} {contains} {held} and {was} not searched: {files}",
+        tilth_core::source::max_file_size_label(),
+    ))
+}
+pub(crate) fn names_phrase<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    const SHOWN: usize = 3;
+    let mut names: Vec<&str> = names.into_iter().collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut quoted: Vec<String> = names.iter().take(SHOWN).map(|n| format!("`{n}`")).collect();
+    let last = match names.len().saturating_sub(SHOWN) {
+        0 => quoted.pop(),
+        1 => Some("1 other name".to_string()),
+        others => Some(format!("{others} other names")),
+    };
+    match last {
+        Some(last) if quoted.is_empty() => last,
+        Some(last) => format!("{} or {last}", quoted.join(", ")),
+        None => String::new(),
+    }
+}
+
+pub(crate) fn oversized_holds(path: &Path, check: &grep_regex::RegexMatcher) -> bool {
+    use grep_matcher::Matcher as _;
+    tilth_core::source::file_holds(path, REGEX_OVERLAP, |window, from| {
+        let found = check.find_at(window, from).ok().flatten()?;
+        Some(found.start()..found.end())
+    })
+}
+
+const REGEX_OVERLAP: usize = 64 << 10;
+
+pub(crate) fn size_check_matcher(pattern: &str) -> Option<grep_regex::RegexMatcher> {
+    grep_regex::RegexMatcherBuilder::new()
+        .multi_line(true)
+        .line_terminator(Some(b'\n'))
+        .build(pattern)
+        .ok()
+}
+
+pub(crate) fn record(list: &std::sync::Mutex<Vec<PathBuf>>, path: &Path) {
+    list.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(path.to_path_buf());
+}
+
+pub(crate) fn sorted(list: std::sync::Mutex<Vec<PathBuf>>) -> Vec<PathBuf> {
+    let mut paths = list
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    paths.sort();
+    paths
+}
+
+fn other_owners_note(result: &SearchResult) -> String {
+    let (Some(owner), name) = tilth_core::search::scope::split_qualified(&result.query) else {
+        return String::new();
+    };
+    // Only free definitions of the name: the qualifier is no type that holds
+    // the wrong one (`res` in `res.send` is a variable), so there is no
+    // owner to correct.
+    if result.other_owners.iter().all(|o| o.owner.is_none()) {
+        return String::new();
+    }
+    format!(
+        "\n\n> No `{name}` is defined in `{owner}`. Definitions of `{name}`: {}",
+        owner_candidates(&result.query, &result.other_owners, &result.scope)
+    )
+}
+
+pub(crate) fn owner_candidates(
+    query: &str,
+    others: &[crate::types::OtherOwner],
+    scope: &Path,
+) -> String {
+    const SHOWN: usize = 5;
+    let name = tilth_core::search::scope::split_qualified(query).1;
+    let sep = if query.ends_with(&format!("::{name}")) {
+        "::"
+    } else {
+        "."
+    };
+    let listed = others.iter().map(|o| {
+        let place = format!("{}:{}", rel(&o.path, scope), o.line);
+        o.owner.as_ref().map_or_else(
+            || format!("{name} ({place})"),
+            |owner| format!("{owner}{sep}{name} ({place})"),
+        )
+    });
+    format::capped_list(listed, SHOWN)
+}
+
+fn skipped_large_note(result: &SearchResult) -> String {
+    let mut note = other_owners_note(result);
+    let held = names_phrase([result.skipped_for.as_str()]);
+    if let Some(skipped) = skipped_files_note(&result.skipped_large, &held, &result.scope) {
+        note.push_str("\n\n> ");
+        note.push_str(&skipped);
+    }
+    note
+}
+
+const CALLS_SHOWN: usize = 8;
+const CHILDREN_SHOWN: usize = 15;
+const SIBLINGS_SHOWN: usize = 6;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2394,7 +2577,9 @@ mod tests {
             None,
             false,
         );
-        assert!(matches!(single, Err(TilthError::IoError { path, .. }) if path == missing));
+        assert!(
+            matches!(single, Err(TilthError::InvalidQuery { query, .. }) if query == missing.display().to_string())
+        );
 
         let other_missing = root.path().join("also_missing");
         let all_failed = search_content_raw_scopes(
@@ -2408,11 +2593,11 @@ mod tests {
         );
         assert!(matches!(
             search_symbol_raw("marker", &missing, None, false),
-            Err(TilthError::IoError { .. })
+            Err(TilthError::InvalidQuery { .. })
         ));
         assert!(matches!(
             glob::search("*.rs", &missing),
-            Err(TilthError::IoError { .. })
+            Err(TilthError::InvalidQuery { .. })
         ));
 
         let result = search_content_raw_scopes(
@@ -2430,7 +2615,7 @@ mod tests {
         assert_eq!(result.scope_errors.len(), 1);
         let out =
             format_raw_result_scopes(&result, &[good, missing], &OutlineCache::new()).unwrap();
-        assert!(out.contains("at least 1 matches"), "{out}");
+        assert!(out.contains("at least 1 match"), "{out}");
         assert!(out.contains("## Scope errors"), "{out}");
     }
 
@@ -2485,6 +2670,11 @@ mod tests {
         let good = root.path().join("good");
         let failed = root.path().join("failed");
         let mut result = SearchResult {
+            code_definitions: 0,
+            skipped_large: Vec::new(),
+            skipped_for: String::new(),
+            other_owners: Vec::new(),
+
             query: "target".to_string(),
             scope: root.path().to_path_buf(),
             matches: Vec::new(),
@@ -2524,6 +2714,11 @@ mod tests {
         let results: Vec<_> = ["alpha", "beta"]
             .into_iter()
             .map(|query| SearchResult {
+                code_definitions: 0,
+                skipped_large: Vec::new(),
+                skipped_for: String::new(),
+                other_owners: Vec::new(),
+
                 query: query.to_string(),
                 scope: root.path().to_path_buf(),
                 matches: Vec::new(),
@@ -2546,7 +2741,7 @@ mod tests {
                 alias_paths: std::collections::HashMap::new(),
             })
             .collect();
-        assert!(one_root_multi_symbol_header(&results[0]).contains("at least 1 matches"));
+        assert!(one_root_multi_symbol_header(&results[0]).contains("at least 1 match"));
         let out = format_multi_symbol_scope_results(
             &results,
             &[good, failed],
@@ -3184,7 +3379,7 @@ mod tests {
         std::fs::write(&p, "class Foo {\n  bar() {\n    const x = 1;\n  }\n}\n").unwrap();
 
         let m = Match {
-            path: p.clone(),
+            path: p,
             line: 3,
             text: "    const x = 1;".to_string(),
             is_definition: false,
@@ -3278,7 +3473,7 @@ mod tests {
         std::fs::write(&p, src).unwrap();
 
         let m = Match {
-            path: p.clone(),
+            path: p,
             line: 4,
             text: "    pub fn exit_code(&self) -> i32 {".to_string(),
             is_definition: true,
@@ -3422,6 +3617,11 @@ mod tests {
     #[test]
     fn hidden_beyond_facets_reports_uncategorized_collected_cap_hits() {
         let result = SearchResult {
+            code_definitions: 0,
+            skipped_large: Vec::new(),
+            skipped_for: String::new(),
+            other_owners: Vec::new(),
+
             query: "target".to_string(),
             scope: PathBuf::from("."),
             matches: Vec::new(),
@@ -3449,6 +3649,11 @@ mod tests {
         let one = root.path().join("one");
         let two = root.path().join("two");
         let result = SearchResult {
+            code_definitions: 0,
+            skipped_large: Vec::new(),
+            skipped_for: String::new(),
+            other_owners: Vec::new(),
+
             query: "target".to_string(),
             scope: root.path().to_path_buf(),
             matches: Vec::new(),
@@ -3487,7 +3692,7 @@ mod tests {
         // Mimic the `Match` `find_defs_markdown_buf` would produce for a
         // markdown-heading def: weight 30, def_range covers the section span.
         let m = Match {
-            path: p.clone(),
+            path: p,
             line: 3, // `## Session 50`
             text: "## Session 50".to_string(),
             is_definition: true,
@@ -3545,7 +3750,7 @@ mod tests {
         std::fs::write(&p, &content).unwrap();
 
         let m = Match {
-            path: p.clone(),
+            path: p,
             line: 1,
             text: "## Big Section".to_string(),
             is_definition: true,
@@ -3617,7 +3822,7 @@ mod tests {
         std::fs::write(&p, &content).unwrap();
 
         let m = Match {
-            path: p.clone(),
+            path: p,
             line: 1,
             text: "## Big Section".to_string(),
             is_definition: true,

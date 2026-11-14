@@ -84,6 +84,14 @@ pub(super) fn page_raw_scopes(
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
+#[expect(
+    clippy::expect_used,
+    reason = "by design: the branch verifies exactly one failure before popping it"
+)]
 fn combine_scoped_results_with_cap<F>(
     scopes: &[PathBuf],
     max_matches: usize,
@@ -115,11 +123,17 @@ where
     let mut uncollected_usages_cross = 0;
     let mut file_ledger: Option<HashMap<PathBuf, FileTotals>> = None;
     let mut complete = true;
+    let mut skipped_large = Vec::new();
+    let mut other_owners = Vec::new();
+    let mut skipped_for = String::new();
 
     for scope in &scopes {
         match search(scope) {
             Ok(result) => {
                 any_ok = true;
+                skipped_large.extend(result.skipped_large.iter().cloned());
+                other_owners.extend(result.other_owners.iter().cloned());
+                skipped_for.clone_from(&result.skipped_for);
                 if matches!(result.count_estimate, CountEstimate::Observed { .. }) {
                     complete = false;
                 }
@@ -251,9 +265,24 @@ where
         totals
     };
 
+    let code_definitions = merged
+        .iter()
+        .filter(|m| m.is_definition && m.def_weight > 30)
+        .count();
+    skipped_large.sort();
+    skipped_large.dedup();
+    other_owners.sort();
+    other_owners.dedup();
+    if code_definitions > 0 {
+        other_owners.clear();
+    }
     merged.truncate(max_matches);
 
     Ok(SearchResult {
+        code_definitions,
+        skipped_large,
+        skipped_for,
+        other_owners,
         query,
         scope: display_scope,
         matches: merged,
@@ -285,9 +314,8 @@ fn preferred_observed_path(candidate: &Path, current: &Path) -> bool {
     let canonical = candidate
         .canonicalize()
         .unwrap_or_else(|_| candidate.to_path_buf());
-    let candidate_absolute =
-        std::path::absolute(candidate).unwrap_or_else(|_| candidate.to_path_buf());
-    let current_absolute = std::path::absolute(current).unwrap_or_else(|_| current.to_path_buf());
+    let candidate_absolute = crate::search_scopes::absolute_path(candidate);
+    let current_absolute = crate::search_scopes::absolute_path(current);
     if candidate_absolute == canonical {
         return current_absolute != canonical;
     }
@@ -317,9 +345,9 @@ fn common_display_root(scopes: &[PathBuf]) -> PathBuf {
     if scopes.len() == 1 {
         return scopes[0].clone();
     }
-    let mut common = std::path::absolute(&scopes[0]).unwrap_or_else(|_| scopes[0].clone());
+    let mut common = crate::search_scopes::absolute_path(&scopes[0]);
     for scope in &scopes[1..] {
-        let scope = std::path::absolute(scope).unwrap_or_else(|_| scope.clone());
+        let scope = crate::search_scopes::absolute_path(scope);
         while !scope.starts_with(&common) {
             if !common.pop() {
                 return PathBuf::from(".");
@@ -391,6 +419,10 @@ mod tests {
         let definitions = matches.iter().filter(|m| m.is_definition).count();
         let f = facets::facet_matches(matches.clone(), scope);
         SearchResult {
+            code_definitions: 0,
+            skipped_large: Vec::new(),
+            skipped_for: String::new(),
+            other_owners: Vec::new(),
             query: "target".to_string(),
             scope: scope.to_path_buf(),
             total_found,
@@ -422,20 +454,15 @@ mod tests {
         std::fs::write(&file, "pub fn target() {}\n").unwrap();
 
         let mut searches = 0;
-        let combined = combine_scoped_results(
-            &[root.clone(), nested.clone()],
-            false,
-            None,
-            Some("*.rs"),
-            |_| {
+        let combined =
+            combine_scoped_results(&[root.clone(), nested], false, None, Some("*.rs"), |_| {
                 searches += 1;
                 Ok(result(
                     root.as_path(),
                     vec![test_match(file.clone(), 1, true)],
                 ))
-            },
-        )
-        .expect("combine should succeed");
+            })
+            .expect("combine should succeed");
 
         assert_eq!(
             searches, 2,
@@ -465,12 +492,8 @@ mod tests {
         std::fs::write(&usage_path, "fn use_it() { target(); }\n").unwrap();
         std::fs::write(&def_path, "pub fn target() {}\n").unwrap();
 
-        let combined = combine_scoped_results(
-            &[earlier.clone(), later.clone()],
-            false,
-            None,
-            None,
-            |scope| {
+        let combined =
+            combine_scoped_results(&[earlier.clone(), later], false, None, None, |scope| {
                 if scope == earlier {
                     Ok(result(
                         scope,
@@ -479,9 +502,8 @@ mod tests {
                 } else {
                     Ok(result(scope, vec![test_match(def_path.clone(), 1, true)]))
                 }
-            },
-        )
-        .expect("combine should succeed");
+            })
+            .expect("combine should succeed");
 
         let first = combined.matches.first().expect("missing first match");
         assert!(
@@ -504,15 +526,14 @@ mod tests {
             matches.push(test_match(path, 1, false));
         }
 
-        let combined =
-            combine_scoped_results(&[scope.clone(), other.clone()], false, None, None, |s| {
-                if s == scope {
-                    Ok(result(s, matches.clone()))
-                } else {
-                    Ok(result(s, Vec::new()))
-                }
-            })
-            .expect("combine should succeed");
+        let combined = combine_scoped_results(&[scope.clone(), other], false, None, None, |s| {
+            if s == scope {
+                Ok(result(s, matches.clone()))
+            } else {
+                Ok(result(s, Vec::new()))
+            }
+        })
+        .expect("combine should succeed");
 
         assert_eq!(
             combined.total_found, 120,
@@ -671,10 +692,7 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(nested.join("match.rs"), "scope_count_needle\n").unwrap();
 
-        for scopes in [
-            vec![root.clone(), nested.clone()],
-            vec![nested.clone(), root.clone()],
-        ] {
+        for scopes in [vec![root.clone(), nested.clone()], vec![nested, root]] {
             for search in [content_raw_scopes, regex_raw_scopes] {
                 let result = search("scope_count_needle", &scopes, None, None, false).unwrap();
                 assert_eq!(result.total_found, 1);
@@ -705,14 +723,8 @@ mod tests {
             false,
         )
         .expect("forward order should succeed");
-        let reversed = symbol_raw_scopes(
-            "anchored_target",
-            &[root.clone(), nested.clone()],
-            None,
-            None,
-            false,
-        )
-        .expect("reversed order should succeed");
+        let reversed = symbol_raw_scopes("anchored_target", &[root, nested], None, None, false)
+            .expect("reversed order should succeed");
 
         for combined in [&forward, &reversed] {
             assert_eq!(
@@ -806,7 +818,7 @@ mod tests {
 
         for scopes in [
             vec![scope_a.clone(), scope_b.clone()],
-            vec![scope_b.clone(), scope_a.clone()],
+            vec![scope_b, scope_a.clone()],
         ] {
             let combined = combine_scoped_results(&scopes, false, None, None, |scope| {
                 if scope == scope_a {
@@ -926,7 +938,7 @@ mod tests {
 
         for scopes in [
             vec![source_scope.clone(), test_scope.clone()],
-            vec![test_scope.clone(), source_scope.clone()],
+            vec![test_scope, source_scope.clone()],
         ] {
             let combined = combine_scoped_results(&scopes, false, None, None, |scope| {
                 if scope == source_scope {
@@ -966,7 +978,7 @@ mod tests {
 
         for scopes in [
             vec![source_scope.clone(), test_scope.clone()],
-            vec![test_scope.clone(), source_scope.clone()],
+            vec![test_scope, source_scope.clone()],
         ] {
             let combined = combine_scoped_results(&scopes, false, None, None, |scope| {
                 if scope == source_scope {
@@ -1035,10 +1047,7 @@ mod tests {
         let parent_canonical = parent.canonicalize().unwrap();
         let child_canonical = child.canonicalize().unwrap();
 
-        for scopes in [
-            vec![parent.clone(), child.clone()],
-            vec![child.clone(), parent.clone()],
-        ] {
+        for scopes in [vec![parent.clone(), child.clone()], vec![child, parent]] {
             let combined =
                 content_raw_scopes("overlap_ledger_needle", &scopes, None, Some("*.rs"), false)
                     .expect("overlapping content search should succeed");
@@ -1270,7 +1279,7 @@ mod tests {
             root,
             vec![
                 test_match(physical.clone(), 1, false),
-                test_match(competitor.clone(), 1, false),
+                test_match(competitor, 1, false),
             ],
         );
         collected
@@ -1328,9 +1337,7 @@ mod tests {
         collected
             .alias_paths
             .insert((physical.clone(), true), vec![physical.clone()]);
-        collected
-            .alias_paths
-            .insert((physical.clone(), false), vec![alias]);
+        collected.alias_paths.insert((physical, false), vec![alias]);
         let mut collected = Some(collected);
         let combined = combine_scoped_results(&[root.to_path_buf()], false, None, None, |_| {
             Ok(collected.take().expect("one root"))
@@ -1439,7 +1446,7 @@ mod tests {
         std::fs::write(one.join("lib.rs"), "target();\n").unwrap();
 
         let single = vec![one.clone()];
-        let multi = vec![one.clone(), two.clone()];
+        let multi = vec![one, two];
         for scopes in [&single, &multi] {
             assert!(symbol_raw_scopes("target", scopes, None, Some("[unclosed"), false).is_err());
             assert!(content_raw_scopes("target", scopes, None, Some("[unclosed"), false).is_err());

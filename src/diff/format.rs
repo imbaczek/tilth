@@ -2,7 +2,7 @@ use std::fmt::Write;
 use std::path::Path;
 
 use crate::budget;
-use crate::format::rel;
+use crate::format::{noun, rel};
 use crate::types::estimate_tokens;
 
 use super::{
@@ -21,19 +21,27 @@ use super::{
 /// # Diff: {source_label} — N files, M modified, K added (~X tokens)
 ///
 /// ## path (N symbols)
-///   [~:sig]  fn name(old) → (new)    L42
-///   [~]      fn name                 L88  (body, 44→51 lines)
-///   [+]      fn name(sig)            L120 (new, 18 lines)
+///   [~:sig]  name — fn name(old) → fn name(new)    L42
+///   [~]      Type::name                            L88  (body, 44→51 lines)
+///   [+]      name                                  L120 (new, 18 lines)
 ///
 /// ## package-lock.json (generated, N lines changed — summarized)
+///
+/// ## path (symbols unavailable: why a side could not be read)
+///
+/// ## [~] path:Type::name — body changed (L88-138)
+///   -  90| removed line (old-file line number)
+///   +  90| added line
 /// ```
 ///
-/// `file_meta` is parallel to `overlays`: `(path, is_generated, is_binary)`.
+/// The sections at the end belong to the first `expand` changed symbols, as
+/// [`write_expanded`] picks them. They come after the warnings, so a budget
+/// cut takes them before any file or warning.
 pub(crate) fn format_overview(
     overlays: &[FileOverlay],
-    file_meta: &[(&Path, bool, bool)],
     warnings: &[String],
     source_label: &str,
+    expand: usize,
     budget: Option<u64>,
 ) -> String {
     let scope = Path::new(".");
@@ -60,33 +68,33 @@ pub(crate) fn format_overview(
         "# Diff: {} — {} {}, {} modified, {} added",
         source_label,
         file_count,
-        if file_count == 1 { "file" } else { "files" },
+        noun(file_count, "file", "files"),
         fn_modified,
         fn_added,
     );
 
-    for (i, overlay) in overlays.iter().enumerate() {
-        let (path, is_generated, is_binary) = file_meta[i];
-        let rel_path = rel(path, scope);
+    for overlay in overlays {
+        let rel_path = rel(&overlay.path, scope);
 
         let _ = writeln!(out);
 
-        if is_binary {
+        if overlay.is_binary {
             let _ = writeln!(out, "## {rel_path} (binary)");
             continue;
         }
 
-        if is_generated {
-            let changed_lines: usize = overlay
-                .attributed_hunks
-                .iter()
-                .flat_map(|(_, lines)| lines.iter())
-                .filter(|l| l.kind != DiffLineKind::Context)
-                .count();
+        if overlay.is_generated {
+            let changed_lines = overlay.added + overlay.removed;
             let _ = writeln!(
                 out,
-                "## {rel_path} (generated, {changed_lines} lines changed — summarized)"
+                "## {rel_path} (generated, {changed_lines} {} changed — summarized)",
+                noun(changed_lines, "line", "lines")
             );
+            continue;
+        }
+
+        if let Some(error) = &overlay.read_error {
+            let _ = writeln!(out, "## {rel_path} (symbols unavailable: {error})");
             continue;
         }
 
@@ -98,7 +106,8 @@ pub(crate) fn format_overview(
             .collect();
 
         let sym_count = visible.len();
-        let _ = writeln!(out, "## {rel_path} ({sym_count} symbols)");
+        let symbols = noun(sym_count, "symbol", "symbols");
+        let _ = writeln!(out, "## {rel_path} ({sym_count} {symbols})");
 
         for change in &visible {
             let line = format_symbol_line(change);
@@ -106,13 +115,9 @@ pub(crate) fn format_overview(
         }
     }
 
-    // Warnings at the bottom.
-    if !warnings.is_empty() {
-        let _ = writeln!(out);
-        for w in warnings {
-            let _ = writeln!(out, "⚠ {w}");
-        }
-    }
+    // Warnings at the bottom, then the expanded symbols.
+    write_warnings(&mut out, warnings);
+    write_expanded(&mut out, overlays, scope, expand);
 
     // Patch in the token count now that we know the full size.
     let token_count = estimate_tokens(out.len() as u64);
@@ -121,7 +126,7 @@ pub(crate) fn format_overview(
             "# Diff: {} — {} {}, {} modified, {} added (~{} tokens)",
             source_label,
             file_count,
-            if file_count == 1 { "file" } else { "files" },
+            noun(file_count, "file", "files"),
             fn_modified,
             fn_added,
             token_count,
@@ -142,20 +147,25 @@ pub(crate) fn format_overview(
 /// ```text
 /// # Diff: path — N symbols touched, +X/−Y lines
 ///
-/// ## [~:sig] fn name — signature changed (L42-93)
+/// ## [~:sig] Type::name — signature changed (L42-93)
 ///   BEFORE: old_sig
 ///   AFTER:  new_sig
-///   +48| added line
-///   -49| removed line
-///    50| context line
+///   +  48| added line
+///   -  49| removed line (old-file line number)
+///      50| context line
 ///
-/// ## [ ] fn unchanged_name (L100-120, unchanged)
+/// ## [ ] unchanged_name (L100-120, unchanged)
+///
+/// ## outside symbols
+///   +   3| use std::io;
 /// ```
-pub(crate) fn format_file_detail(overlay: &FileOverlay, budget: Option<u64>) -> String {
+pub(crate) fn format_file_detail(
+    overlay: &FileOverlay,
+    warnings: &[String],
+    budget: Option<u64>,
+) -> String {
     let scope = Path::new(".");
     let rel_path = rel(&overlay.path, scope);
-
-    let (insertions, deletions) = count_insertions_deletions(overlay);
 
     let sym_touched: usize = overlay
         .symbol_changes
@@ -163,33 +173,44 @@ pub(crate) fn format_file_detail(overlay: &FileOverlay, budget: Option<u64>) -> 
         .filter(|c| !matches!(c.change, ChangeType::Unchanged))
         .count();
 
+    let symbols = overlay.read_error.as_ref().map_or_else(
+        || {
+            let symbols = noun(sym_touched, "symbol", "symbols");
+            format!("{sym_touched} {symbols} touched")
+        },
+        |error| format!("symbols unavailable: {error}"),
+    );
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "# Diff: {rel_path} — {sym_touched} symbols touched, +{insertions}/\u{2212}{deletions} lines"
+        "# Diff: {rel_path} — {symbols}, +{}/\u{2212}{} lines",
+        overlay.added, overlay.removed
     );
 
-    // Build a lookup: symbol_name → attributed diff lines.
-    let hunk_map: std::collections::HashMap<&str, &Vec<DiffLine>> = overlay
-        .attributed_hunks
-        .iter()
-        .map(|(name, lines)| (name.as_str(), lines))
-        .collect();
-
     for change in &overlay.symbol_changes {
-        out.push_str(&format_symbol_detail(change, &hunk_map));
+        let (line, end_line) = change.span();
+        let name = change.qualified_name();
+
+        if matches!(change.change, ChangeType::Unchanged) {
+            let _ = writeln!(out, "\n## [ ] {name} (L{line}-{end_line}, unchanged)");
+            continue;
+        }
+
+        write_change(&mut out, &name, change);
     }
 
-    for (name, lines) in &overlay.attributed_hunks {
-        if !overlay
-            .symbol_changes
-            .iter()
-            .any(|change| &super::symbol_key(change) == name)
-        {
-            let _ = writeln!(out, "\n## {name}");
-            write_diff_lines(&mut out, lines, 1);
+    // Lines no symbol holds: all of a text file, or imports and comments
+    // between symbols. A file with no symbols needs no heading for them.
+    if !overlay.other_lines.is_empty() {
+        if overlay.symbol_changes.is_empty() {
+            out.push('\n');
+        } else {
+            out.push_str("\n## outside symbols\n");
         }
+        write_diff_lines(&mut out, &overlay.other_lines);
     }
+
+    write_warnings(&mut out, warnings);
 
     if let Some(b) = budget {
         budget::apply(&out, b)
@@ -199,59 +220,71 @@ pub(crate) fn format_file_detail(overlay: &FileOverlay, budget: Option<u64>) -> 
 }
 
 /// Format detailed view of a single named function within a file's diff.
+///
+/// `fn_name` is a qualified name (`Type::method`, or `Type.method`) or a bare
+/// one. A bare name that several changed symbols share is ambiguous. An
+/// unchanged symbol of the name is shown only when no changed one has it.
 pub(crate) fn format_function_detail(overlay: &FileOverlay, fn_name: &str) -> String {
-    let candidates: Vec<_> = overlay
+    let wanted = fn_name.replace('.', "::");
+    let qualified: Vec<&SymbolChange> = overlay
         .symbol_changes
         .iter()
-        .filter(|c| c.name == fn_name || c.name.rsplit("::").next() == Some(fn_name))
+        .filter(|c| c.qualified_name() == wanted)
         .collect();
-    if candidates.len() > 1 {
-        return format!(
-            "# Diff: {} — `{fn_name}` is ambiguous; use a qualified symbol name",
-            overlay.path.display()
-        );
+    let mut candidates: Vec<&SymbolChange> = if qualified.is_empty() {
+        overlay
+            .symbol_changes
+            .iter()
+            .filter(|c| c.name == fn_name)
+            .collect()
+    } else {
+        qualified
+    };
+    if candidates
+        .iter()
+        .any(|c| !matches!(c.change, ChangeType::Unchanged))
+    {
+        candidates.retain(|c| !matches!(c.change, ChangeType::Unchanged));
     }
-    let change = candidates.first().copied();
 
-    let Some(change) = change else {
-        return format!(
-            "# Diff: {} — `{fn_name}` not found in diff",
-            overlay.path.display()
-        );
+    let change = match candidates.as_slice() {
+        [] => {
+            let why = overlay
+                .read_error
+                .as_ref()
+                .map_or_else(String::new, |error| {
+                    format!(" (symbols unavailable: {error})")
+                });
+            return format!(
+                "# Diff: {} — `{fn_name}` not found in diff{why}",
+                overlay.path.display()
+            );
+        }
+        [one] => *one,
+        many => {
+            let names: Vec<String> = many.iter().map(|c| c.qualified_name()).collect();
+            return format!(
+                "# Diff: {} — `{fn_name}` is ambiguous: {}. Name one as path:Type::{fn_name}",
+                overlay.path.display(),
+                names.join(", ")
+            );
+        }
     };
 
     let marker = format_marker(&change.change, &change.match_confidence);
     let label = change_type_label(&change.change);
-    let line = change.line;
-    let end_line = symbol_end_line(change);
+    let (line, end_line) = change.span();
+    let name = change.qualified_name();
 
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "# Diff: {} — {marker} {fn_name} (L{line}-{end_line})",
+        "# Diff: {} — {marker} {name} (L{line}-{end_line})",
         overlay.path.display()
     );
-    let _ = writeln!(out, "  {fn_name} ({label})");
-
-    if matches!(change.change, ChangeType::SignatureChanged) {
-        if let Some(old_sig) = &change.old_sig {
-            let _ = writeln!(out, "  BEFORE: {old_sig}");
-        }
-        if let Some(new_sig) = &change.new_sig {
-            let _ = writeln!(out, "  AFTER:  {new_sig}");
-        }
-    }
-
-    let empty: &[DiffLine] = &[];
-    let lines = overlay
-        .attributed_hunks
-        .iter()
-        .find(|(name, _)| name == &super::symbol_key(change))
-        .map_or(empty, |(_, lines)| lines.as_slice());
-
-    if !lines.is_empty() {
-        write_diff_lines(&mut out, lines, line);
-    }
+    let _ = writeln!(out, "  {name} ({label})");
+    write_signatures(&mut out, change);
+    write_diff_lines(&mut out, &change.lines);
 
     out
 }
@@ -316,9 +349,10 @@ pub(crate) fn format_log(summaries: &[CommitSummary], scope: &str, budget: Optio
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "# Log: {scope} — {n_commits} {}, {total_files} {}, {total_fns} functions touched",
-        if n_commits == 1 { "commit" } else { "commits" },
-        if total_files == 1 { "file" } else { "files" },
+        "# Log: {scope} — {n_commits} {}, {total_files} {}, {total_fns} {} touched",
+        noun(n_commits, "commit", "commits"),
+        noun(total_files, "file", "files"),
+        noun(total_fns, "function", "functions"),
     );
 
     let now = std::time::SystemTime::now()
@@ -353,7 +387,7 @@ pub(crate) fn format_log(summaries: &[CommitSummary], scope: &str, budget: Optio
                     format!(
                         "{} {}",
                         format_marker(&c.change, &c.match_confidence),
-                        c.name
+                        c.qualified_name()
                     )
                 })
                 .collect();
@@ -366,22 +400,6 @@ pub(crate) fn format_log(summaries: &[CommitSummary], scope: &str, budget: Optio
     } else {
         out
     }
-}
-
-/// Count total insertions and deletions across all attributed hunks in an overlay.
-pub(crate) fn count_insertions_deletions(overlay: &FileOverlay) -> (usize, usize) {
-    let mut insertions = 0usize;
-    let mut deletions = 0usize;
-    for (_, lines) in &overlay.attributed_hunks {
-        for line in lines {
-            match line.kind {
-                DiffLineKind::Added => insertions += 1,
-                DiffLineKind::Removed => deletions += 1,
-                DiffLineKind::Context => {}
-            }
-        }
-    }
-    (insertions, deletions)
 }
 
 // ---------------------------------------------------------------------------
@@ -406,40 +424,48 @@ fn format_marker(change: &ChangeType, confidence: &MatchConfidence) -> String {
     }
 }
 
+/// Number of lines in a span.
+fn span_len((start, end): (u32, u32)) -> u32 {
+    end.saturating_sub(start) + 1
+}
+
 /// Format one symbol change as a single overview line (used inside file sections).
 fn format_symbol_line(change: &SymbolChange) -> String {
     let marker = format_marker(&change.change, &change.match_confidence);
-    let name = &change.name;
-    let line_no = change.line;
+    let (line_no, _) = change.span();
 
-    let mut s = format!("{marker:<8} {name}");
+    let mut s = format!("{marker:<8} {}", change.qualified_name());
 
-    // For signature changes, append old → new.
+    // A signature already holds the name, so it follows the name whole.
     if matches!(change.change, ChangeType::SignatureChanged) {
         if let (Some(old), Some(new)) = (&change.old_sig, &change.new_sig) {
-            let _ = write!(s, "({old}) → ({new})");
+            let _ = write!(s, " — {old} → {new}");
         }
     }
 
-    // Right-align line number at column ~50.
-    let pad = 50usize.saturating_sub(s.len());
+    // Line number at column ~50, at least two spaces after the text.
+    let pad = 50usize.saturating_sub(s.chars().count()).max(2);
     let _ = write!(s, "{:>pad$}L{line_no}", "");
 
     // Trailing annotation.
     match &change.change {
         ChangeType::BodyChanged => {
-            if let Some((old_sz, new_sz)) = change.size_delta {
-                let _ = write!(s, "  (body, {old_sz}→{new_sz} lines)");
+            if let (Some(old), Some(new)) = (change.old_span, change.new_span) {
+                let (old, new) = (span_len(old), span_len(new));
+                let lines = noun(new, "line", "lines");
+                let _ = write!(s, "  (body, {old}→{new} {lines})");
             }
         }
         ChangeType::Added => {
-            if let Some((_, new_sz)) = change.size_delta {
-                let _ = write!(s, "  (new, {new_sz} lines)");
+            if let Some(new) = change.new_span {
+                let new = span_len(new);
+                let _ = write!(s, "  (new, {new} {})", noun(new, "line", "lines"));
             }
         }
         ChangeType::Deleted => {
-            if let Some((old_sz, _)) = change.size_delta {
-                let _ = write!(s, "  (deleted, {old_sz} lines)");
+            if let Some(old) = change.old_span {
+                let old = span_len(old);
+                let _ = write!(s, "  (deleted, {old} {})", noun(old, "line", "lines"));
             }
         }
         ChangeType::Moved { old_path } | ChangeType::RenamedAndMoved { old_path, .. } => {
@@ -465,37 +491,64 @@ fn change_type_label(change: &ChangeType) -> &'static str {
     }
 }
 
-/// Write diff lines with +/-/space prefixes and line numbers.
-/// Line numbers track `new_line` — removed lines don't advance it.
-fn write_diff_lines(out: &mut String, lines: &[DiffLine], base_line: u32) {
-    let mut new_line = base_line;
+/// One changed symbol's section, under `name`: its heading, any signature
+/// change, and its patch lines.
+fn write_change(out: &mut String, name: &str, change: &SymbolChange) {
+    let (line, end_line) = change.span();
+    let marker = format_marker(&change.change, &change.match_confidence);
+    let label = change_type_label(&change.change);
+    let _ = writeln!(out, "\n## {marker} {name} — {label} (L{line}-{end_line})");
+    write_signatures(out, change);
+    write_diff_lines(out, &change.lines);
+}
+
+/// The sections of the first `n` changed symbols in overview order, each
+/// named `path:symbol` as a scope names it. A symbol whose changed lines all
+/// sit in smaller changed symbols, such as an `impl` around changed methods,
+/// has nothing of its own to show and is passed over.
+fn write_expanded(out: &mut String, overlays: &[FileOverlay], scope: &Path, n: usize) {
+    let changes = overlays
+        .iter()
+        .flat_map(|o| o.symbol_changes.iter().map(move |c| (o, c)))
+        .filter(|(_, c)| !matches!(c.change, ChangeType::Unchanged) && !c.lines.is_empty())
+        .take(n);
+    for (overlay, change) in changes {
+        let name = format!("{}:{}", rel(&overlay.path, scope), change.qualified_name());
+        write_change(out, &name, change);
+    }
+}
+
+/// BEFORE and AFTER lines for a signature change.
+fn write_signatures(out: &mut String, change: &SymbolChange) {
+    if matches!(change.change, ChangeType::SignatureChanged) {
+        if let Some(old_sig) = &change.old_sig {
+            let _ = writeln!(out, "  BEFORE: {old_sig}");
+        }
+        if let Some(new_sig) = &change.new_sig {
+            let _ = writeln!(out, "  AFTER:  {new_sig}");
+        }
+    }
+}
+
+/// Write diff lines with +/-/space prefixes and their file line numbers: the
+/// old file's for a removed line, the new file's otherwise.
+fn write_diff_lines(out: &mut String, lines: &[DiffLine]) {
     for dl in lines {
         let prefix = match dl.kind {
             DiffLineKind::Added => '+',
             DiffLineKind::Removed => '-',
             DiffLineKind::Context => ' ',
         };
-        let shown_line = dl.line.unwrap_or(new_line);
-        let _ = writeln!(out, "  {prefix}{shown_line:>4}| {}", dl.content);
-        match dl.kind {
-            DiffLineKind::Added | DiffLineKind::Context => new_line += 1,
-            DiffLineKind::Removed => {} // old-file line — don't advance new counter
-        }
+        let _ = writeln!(out, "  {prefix}{:>4}| {}", dl.line, dl.content);
     }
 }
 
-/// Compute the end line for a symbol change.
-fn symbol_end_line(change: &SymbolChange) -> u32 {
-    let start = change.line;
-    if let Some((old_sz, new_sz)) = change.size_delta {
-        let sz = if matches!(change.change, ChangeType::Deleted) {
-            old_sz
-        } else {
-            new_sz
-        };
-        start + sz.saturating_sub(1)
-    } else {
-        start
+fn write_warnings(out: &mut String, warnings: &[String]) {
+    if !warnings.is_empty() {
+        let _ = writeln!(out);
+        for w in warnings {
+            let _ = writeln!(out, "⚠ {w}");
+        }
     }
 }
 
@@ -515,188 +568,6 @@ fn format_age(secs: i64) -> String {
     }
     let days = hours / 24;
     format!("{days}d ago")
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-fn format_symbol_detail(
-    change: &SymbolChange,
-    hunk_map: &std::collections::HashMap<&str, &Vec<DiffLine>>,
-) -> String {
-    let mut out = String::new();
-    let line = change.line;
-    let end_line = symbol_end_line(change);
-
-    if matches!(change.change, ChangeType::Unchanged) {
-        if !hunk_map.contains_key(super::symbol_key(change).as_str()) {
-            return out;
-        }
-        let _ = writeln!(
-            out,
-            "\n## [ ] {} (L{line}-{end_line}, unchanged)",
-            change.name
-        );
-        return out;
-    }
-
-    let marker = format_marker(&change.change, &change.match_confidence);
-    let label = change_type_label(&change.change);
-
-    let _ = writeln!(
-        out,
-        "\n## {marker} {} — {label} (L{line}-{end_line})",
-        change.name
-    );
-
-    // Signature before/after.
-    if matches!(change.change, ChangeType::SignatureChanged) {
-        if let Some(old_sig) = &change.old_sig {
-            let _ = writeln!(out, "  BEFORE: {old_sig}");
-        }
-        if let Some(new_sig) = &change.new_sig {
-            let _ = writeln!(out, "  AFTER:  {new_sig}");
-        }
-    }
-
-    // Diff lines attributed to this symbol.
-    if let Some(lines) = hunk_map.get(super::symbol_key(change).as_str()) {
-        write_diff_lines(&mut out, lines, line);
-    }
-    out
-}
-
-pub(super) fn format_overview_page(
-    overlays: &[FileOverlay],
-    meta: &[(&Path, bool, bool)],
-    warnings: &[String],
-    label: &str,
-    page: crate::listing::Page,
-    mcp: bool,
-) -> String {
-    let modified = overlays
-        .iter()
-        .flat_map(|overlay| &overlay.symbol_changes)
-        .filter(|change| {
-            matches!(
-                change.change,
-                ChangeType::BodyChanged | ChangeType::SignatureChanged
-            )
-        })
-        .count();
-    let added = overlays
-        .iter()
-        .flat_map(|overlay| &overlay.symbol_changes)
-        .filter(|change| matches!(change.change, ChangeType::Added))
-        .count();
-    let mut header = format!(
-        "# Diff: {label} — {} files, {modified} modified, {added} added",
-        overlays.len()
-    );
-    for warning in warnings {
-        let _ = write!(header, "\n⚠ {warning}");
-    }
-    let (start, end) = page.bounds(overlays.len());
-    let mut indices: Vec<_> = (0..overlays.len()).collect();
-    indices.sort_by_key(|&i| &overlays[i].path);
-    let entries: Vec<_> = indices
-        .into_iter()
-        .skip(start)
-        .take(end - start)
-        .map(|i| {
-            let text = format_overview(
-                std::slice::from_ref(&overlays[i]),
-                &[meta[i]],
-                &[],
-                label,
-                None,
-            );
-            text.split_once('\n')
-                .map_or(String::new(), |(_, body)| body.trim().into())
-        })
-        .collect();
-    page.render_selected(&header, &entries, overlays.len(), "files", mcp)
-}
-
-pub(super) fn format_file_page(
-    overlay: &FileOverlay,
-    page: crate::listing::Page,
-    mcp: bool,
-) -> String {
-    enum Entry<'a> {
-        Symbol(&'a SymbolChange),
-        Hunk(&'a str, &'a [DiffLine]),
-    }
-    impl Entry<'_> {
-        fn position(&self) -> (u32, &str) {
-            match self {
-                Self::Symbol(change) => (change.line, &change.name),
-                Self::Hunk(name, lines) => (
-                    lines.iter().filter_map(|line| line.line).min().unwrap_or(0),
-                    name,
-                ),
-            }
-        }
-    }
-    let (ins, del) = count_insertions_deletions(overlay);
-    let touched = overlay
-        .symbol_changes
-        .iter()
-        .filter(|change| !matches!(change.change, ChangeType::Unchanged))
-        .count();
-    let header = format!(
-        "# Diff: {} — {touched} symbols touched, +{ins}/−{del} lines",
-        overlay.path.display()
-    );
-    let hunks: std::collections::HashMap<_, _> = overlay
-        .attributed_hunks
-        .iter()
-        .map(|(name, lines)| (name.as_str(), lines))
-        .collect();
-    let mut changes: Vec<_> = overlay
-        .symbol_changes
-        .iter()
-        .filter(|change| {
-            !matches!(change.change, ChangeType::Unchanged)
-                || hunks.contains_key(super::symbol_key(change).as_str())
-        })
-        .collect();
-    changes.sort_by(|a, b| (a.line, &a.name).cmp(&(b.line, &b.name)));
-    let mut orphan: Vec<_> = overlay
-        .attributed_hunks
-        .iter()
-        .filter(|(name, _)| {
-            !overlay
-                .symbol_changes
-                .iter()
-                .any(|change| &super::symbol_key(change) == name)
-        })
-        .collect();
-    orphan.sort_by_key(|(name, _)| name);
-    let mut rows: Vec<_> = changes
-        .into_iter()
-        .map(Entry::Symbol)
-        .chain(
-            orphan
-                .into_iter()
-                .map(|(name, lines)| Entry::Hunk(name, lines)),
-        )
-        .collect();
-    rows.sort_by(|a, b| a.position().cmp(&b.position()));
-    let (start, end) = page.bounds(rows.len());
-    let entries: Vec<_> = rows[start..end]
-        .iter()
-        .map(|entry| match entry {
-            Entry::Symbol(change) => format_symbol_detail(change, &hunks).trim().to_string(),
-            Entry::Hunk(name, lines) => {
-                let mut entry = format!("## {name}\n");
-                write_diff_lines(&mut entry, lines, 1);
-                entry
-            }
-        })
-        .collect();
-    page.render_selected(&header, &entries, rows.len(), "symbol/hunk blocks", mcp)
 }
 
 pub(super) fn format_function_page(
@@ -744,57 +615,123 @@ pub(super) fn format_log_page(
     page.render_selected(&header, &entries, summaries.len(), "commits", mcp)
 }
 
+pub(super) fn format_overview_page(
+    overlays: &[FileOverlay],
+    warnings: &[String],
+    label: &str,
+    page: crate::listing::Page,
+    mcp: bool,
+) -> String {
+    let summary = format_overview(overlays, warnings, label, 0, None);
+    let header = summary.lines().next().unwrap_or("");
+    let mut ordered: Vec<_> = overlays.iter().collect();
+    ordered.sort_by_key(|o| &o.path);
+    let (start, end) = page.bounds(ordered.len());
+    let rows: Vec<_> = ordered[start..end]
+        .iter()
+        .map(|o| {
+            let text = format_overview(std::slice::from_ref(*o), &[], label, 0, None);
+            text.split_once('\n')
+                .map_or(String::new(), |(_, body)| body.trim().into())
+        })
+        .collect();
+    let mut out = page.render_selected(header, &rows, overlays.len(), "files", mcp);
+    write_warnings(&mut out, warnings);
+    out
+}
+pub(super) fn format_file_page(
+    overlay: &FileOverlay,
+    page: crate::listing::Page,
+    mcp: bool,
+) -> String {
+    let touched = overlay
+        .symbol_changes
+        .iter()
+        .filter(|c| !matches!(c.change, ChangeType::Unchanged))
+        .count();
+    let header = format!(
+        "# Diff: {} — {touched} symbols touched, +{}/−{} lines",
+        overlay.path.display(),
+        overlay.added,
+        overlay.removed
+    );
+    let mut rows: Vec<_> = overlay
+        .symbol_changes
+        .iter()
+        .filter(|c| !matches!(c.change, ChangeType::Unchanged) || !c.lines.is_empty())
+        .map(|c| {
+            let mut row = String::new();
+            write_change(&mut row, &c.qualified_name(), c);
+            (c.span().0, row)
+        })
+        .collect();
+    if !overlay.other_lines.is_empty() {
+        let mut row = String::from("## other changes\n");
+        write_diff_lines(&mut row, &overlay.other_lines);
+        rows.push((overlay.other_lines[0].line, row));
+    }
+    rows.sort_by_key(|(line, _)| *line);
+    let entries: Vec<_> = rows.into_iter().map(|(_, row)| row).collect();
+    page.render(&header, &entries, "symbol/hunk blocks", mcp)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::diff::{
         ChangeType, Conflict, DiffLine, DiffLineKind, FileOverlay, MatchConfidence, SymbolChange,
     };
-    use crate::types::OutlineKind;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
+    use tilth_core::types::OutlineKind;
 
     fn make_overlay(path: &str, changes: Vec<SymbolChange>) -> FileOverlay {
         FileOverlay {
             path: PathBuf::from(path),
+            old_path: None,
             symbol_changes: changes,
-            attributed_hunks: Vec::new(),
+            other_lines: Vec::new(),
+            added: 0,
+            removed: 0,
             conflicts: Vec::new(),
-            new_content: None,
+            is_generated: false,
+            is_binary: false,
+            read_error: None,
         }
     }
 
     fn make_change(name: &str, change: ChangeType) -> SymbolChange {
         SymbolChange {
             name: name.to_string(),
+            parent: String::new(),
             kind: OutlineKind::Function,
             change,
             match_confidence: MatchConfidence::Exact,
-            line: 42,
-            old_line: Some(42),
-            structural_hash: 0,
+            old_span: Some((42, 51)),
+            new_span: Some((42, 53)),
             old_sig: None,
             new_sig: None,
-            size_delta: Some((10, 12)),
+            lines: Vec::new(),
         }
     }
 
     fn make_sig_change(name: &str, old: &str, new: &str) -> SymbolChange {
         SymbolChange {
             name: name.to_string(),
+            parent: String::new(),
             kind: OutlineKind::Function,
             change: ChangeType::SignatureChanged,
             match_confidence: MatchConfidence::Exact,
-            line: 42,
-            old_line: Some(42),
-            structural_hash: 0,
+            old_span: Some((42, 51)),
+            new_span: Some((42, 51)),
             old_sig: Some(old.to_string()),
             new_sig: Some(new.to_string()),
-            size_delta: Some((10, 10)),
+            lines: Vec::new(),
         }
     }
-
-    // Helper: build file_meta slice referencing the overlays' paths.
-    // Since lifetimes are tricky with inline vec, callers build it manually.
 
     // 1. All 6 change types produce correct markers
     #[test]
@@ -818,9 +755,7 @@ mod tests {
             ),
         ];
         let overlay = make_overlay("src/lib.rs", changes);
-        let path = overlay.path.clone();
-        let meta: Vec<(&Path, bool, bool)> = vec![(&path, false, false)];
-        let out = format_overview(&[overlay], &meta, &[], "HEAD", None);
+        let out = format_overview(&[overlay], &[], "HEAD", 0, None);
         assert!(out.contains("[+]"), "missing [+]:\n{out}");
         assert!(out.contains("[-]"), "missing [-]:\n{out}");
         assert!(out.contains("[~]"), "missing [~]:\n{out}");
@@ -835,9 +770,7 @@ mod tests {
         let mut change = make_change("fn_ambig", ChangeType::Added);
         change.match_confidence = MatchConfidence::Ambiguous(3);
         let overlay = make_overlay("src/lib.rs", vec![change]);
-        let path = overlay.path.clone();
-        let meta: Vec<(&Path, bool, bool)> = vec![(&path, false, false)];
-        let out = format_overview(&[overlay], &meta, &[], "HEAD", None);
+        let out = format_overview(&[overlay], &[], "HEAD", 0, None);
         assert!(out.contains("[?→]"), "expected [?→]:\n{out}");
     }
 
@@ -845,10 +778,8 @@ mod tests {
     #[test]
     fn test_overview_warnings() {
         let overlay = make_overlay("src/lib.rs", vec![]);
-        let path = overlay.path.clone();
-        let meta: Vec<(&Path, bool, bool)> = vec![(&path, false, false)];
         let warnings = vec!["warning: foo changed in 2 locations".to_string()];
-        let out = format_overview(&[overlay], &meta, &warnings, "HEAD", None);
+        let out = format_overview(&[overlay], &warnings, "HEAD", 0, None);
         assert!(
             out.contains("warning: foo changed"),
             "warnings not appended:\n{out}"
@@ -862,29 +793,11 @@ mod tests {
     #[test]
     fn test_overview_generated() {
         let mut overlay = make_overlay("package-lock.json", vec![]);
-        overlay.attributed_hunks = vec![(
-            "top".to_string(),
-            vec![
-                DiffLine {
-                    line: None,
-                    kind: DiffLineKind::Added,
-                    content: "a".to_string(),
-                },
-                DiffLine {
-                    line: None,
-                    kind: DiffLineKind::Removed,
-                    content: "b".to_string(),
-                },
-                DiffLine {
-                    line: None,
-                    kind: DiffLineKind::Context,
-                    content: "c".to_string(),
-                },
-            ],
-        )];
-        let path = overlay.path.clone();
-        let meta: Vec<(&Path, bool, bool)> = vec![(&path, true, false)];
-        let out = format_overview(&[overlay], &meta, &[], "HEAD", None);
+        // The counts come from the patch; a generated file has no symbols.
+        overlay.added = 1;
+        overlay.removed = 1;
+        overlay.is_generated = true;
+        let out = format_overview(&[overlay], &[], "HEAD", 0, None);
         assert!(out.contains("generated"), "missing 'generated':\n{out}");
         assert!(
             out.contains("lines changed"),
@@ -899,10 +812,9 @@ mod tests {
     // 5. Binary files show "(binary)"
     #[test]
     fn test_overview_binary() {
-        let overlay = make_overlay("image.png", vec![]);
-        let path = overlay.path.clone();
-        let meta: Vec<(&Path, bool, bool)> = vec![(&path, false, true)];
-        let out = format_overview(&[overlay], &meta, &[], "HEAD", None);
+        let mut overlay = make_overlay("image.png", vec![]);
+        overlay.is_binary = true;
+        let out = format_overview(&[overlay], &[], "HEAD", 0, None);
         assert!(out.contains("(binary)"), "missing (binary):\n{out}");
     }
 
@@ -915,9 +827,7 @@ mod tests {
             make_change("fn_c", ChangeType::Deleted),
         ];
         let overlay = make_overlay("src/lib.rs", changes);
-        let path = overlay.path.clone();
-        let meta: Vec<(&Path, bool, bool)> = vec![(&path, false, false)];
-        let out = format_overview(&[overlay], &meta, &[], "HEAD", Some(5));
+        let out = format_overview(&[overlay], &[], "HEAD", 0, Some(5));
         assert!(out.contains("truncated"), "expected truncation:\n{out}");
     }
 
@@ -929,9 +839,7 @@ mod tests {
             make_change("fn_unchanged", ChangeType::Unchanged),
         ];
         let overlay = make_overlay("src/lib.rs", changes);
-        let path = overlay.path.clone();
-        let meta: Vec<(&Path, bool, bool)> = vec![(&path, false, false)];
-        let out = format_overview(&[overlay], &meta, &[], "HEAD", None);
+        let out = format_overview(&[overlay], &[], "HEAD", 0, None);
         assert!(out.contains("fn_changed"), "changed fn missing:\n{out}");
         assert!(
             !out.contains("fn_unchanged"),
@@ -947,10 +855,7 @@ mod tests {
             "src/b.rs",
             vec![make_change("fn_b", ChangeType::BodyChanged)],
         );
-        let path_a = overlay_a.path.clone();
-        let path_b = overlay_b.path.clone();
-        let meta: Vec<(&Path, bool, bool)> = vec![(&path_a, false, false), (&path_b, false, false)];
-        let out = format_overview(&[overlay_a, overlay_b], &meta, &[], "HEAD", None);
+        let out = format_overview(&[overlay_a, overlay_b], &[], "HEAD", 0, None);
         assert!(out.contains("2 files"), "wrong file count:\n{out}");
         assert!(out.contains("src/a.rs"), "missing a.rs:\n{out}");
         assert!(out.contains("src/b.rs"), "missing b.rs:\n{out}");
@@ -961,9 +866,7 @@ mod tests {
     fn test_overview_signature_annotation() {
         let change = make_sig_change("process", "fn process(x: i32)", "fn process(x: i64)");
         let overlay = make_overlay("src/lib.rs", vec![change]);
-        let path = overlay.path.clone();
-        let meta: Vec<(&Path, bool, bool)> = vec![(&path, false, false)];
-        let out = format_overview(&[overlay], &meta, &[], "HEAD", None);
+        let out = format_overview(&[overlay], &[], "HEAD", 0, None);
         assert!(out.contains("[~:sig]"), "missing sig marker:\n{out}");
         assert!(
             out.contains("fn process(x: i32)"),
@@ -976,72 +879,46 @@ mod tests {
         assert!(out.contains('→'), "missing arrow:\n{out}");
     }
 
-    // 10. File detail header — symbol count and +N/-N
+    fn line(kind: DiffLineKind, line: u32, content: &str) -> DiffLine {
+        DiffLine {
+            kind,
+            line,
+            content: content.to_string(),
+        }
+    }
+
+    // 10. File detail header — symbol count and the patch's +N/-N
     #[test]
     fn test_file_detail_header() {
         let mut overlay = make_overlay(
             "src/lib.rs",
             vec![make_change("foo", ChangeType::BodyChanged)],
         );
-        overlay.attributed_hunks = vec![(
-            "foo".to_string(),
-            vec![
-                DiffLine {
-                    line: None,
-                    kind: DiffLineKind::Added,
-                    content: "x".to_string(),
-                },
-                DiffLine {
-                    line: None,
-                    kind: DiffLineKind::Added,
-                    content: "y".to_string(),
-                },
-                DiffLine {
-                    line: None,
-                    kind: DiffLineKind::Removed,
-                    content: "z".to_string(),
-                },
-            ],
-        )];
-        let out = format_file_detail(&overlay, None);
-        assert!(out.starts_with("# Diff: src/lib.rs"), "bad header:\n{out}");
-        assert!(out.contains("+2"), "missing insertions:\n{out}");
-        assert!(out.contains('1'), "missing deletions:\n{out}");
+        overlay.added = 2;
+        overlay.removed = 1;
+        let out = format_file_detail(&overlay, &[], None);
+        assert!(
+            out.starts_with("# Diff: src/lib.rs — 1 symbol touched, +2/\u{2212}1 lines"),
+            "bad header:\n{out}"
+        );
     }
 
-    // 11. File detail — +/-/space prefixes with line numbers
+    // 11. File detail — +/-/space prefixes with each line's own number
     #[test]
     fn test_file_detail_diff_lines() {
-        let mut overlay = make_overlay(
-            "src/lib.rs",
-            vec![make_change("foo", ChangeType::BodyChanged)],
-        );
-        overlay.attributed_hunks = vec![(
-            "foo".to_string(),
-            vec![
-                DiffLine {
-                    line: None,
-                    kind: DiffLineKind::Added,
-                    content: "added line".to_string(),
-                },
-                DiffLine {
-                    line: None,
-                    kind: DiffLineKind::Removed,
-                    content: "removed line".to_string(),
-                },
-                DiffLine {
-                    line: None,
-                    kind: DiffLineKind::Context,
-                    content: "context line".to_string(),
-                },
-            ],
-        )];
-        let out = format_file_detail(&overlay, None);
-        assert!(out.contains('+'), "missing + prefix:\n{out}");
-        assert!(out.contains('-'), "missing - prefix:\n{out}");
-        assert!(out.contains("added line"), "missing added line:\n{out}");
-        assert!(out.contains("removed line"), "missing removed line:\n{out}");
-        assert!(out.contains("context line"), "missing context line:\n{out}");
+        let mut change = make_change("foo", ChangeType::BodyChanged);
+        change.lines = vec![
+            line(DiffLineKind::Removed, 44, "removed line"),
+            line(DiffLineKind::Added, 44, "added line"),
+            line(DiffLineKind::Context, 45, "context line"),
+        ];
+        let mut overlay = make_overlay("src/lib.rs", vec![change]);
+        overlay.other_lines = vec![line(DiffLineKind::Added, 3, "use x;")];
+        let out = format_file_detail(&overlay, &[], None);
+        assert!(out.contains("  -  44| removed line"), "{out}");
+        assert!(out.contains("  +  44| added line"), "{out}");
+        assert!(out.contains("     45| context line"), "{out}");
+        assert!(out.contains("## outside symbols\n  +   3| use x;"), "{out}");
     }
 
     // 12. File detail — BEFORE/AFTER labels for sig change
@@ -1051,7 +928,7 @@ mod tests {
             "src/lib.rs",
             vec![make_sig_change("foo", "foo(x: i32)", "foo(x: i64)")],
         );
-        let out = format_file_detail(&overlay, None);
+        let out = format_file_detail(&overlay, &[], None);
         assert!(out.contains("BEFORE:"), "missing BEFORE:\n{out}");
         assert!(out.contains("AFTER:"), "missing AFTER:\n{out}");
         assert!(out.contains("foo(x: i32)"), "missing old sig:\n{out}");
@@ -1065,16 +942,8 @@ mod tests {
             make_change("fn_changed", ChangeType::BodyChanged),
             make_change("fn_unchanged", ChangeType::Unchanged),
         ];
-        let mut overlay = make_overlay("src/lib.rs", changes);
-        overlay.attributed_hunks = vec![(
-            "fn_unchanged@42".to_string(),
-            vec![DiffLine {
-                line: None,
-                kind: DiffLineKind::Context,
-                content: "context".to_string(),
-            }],
-        )];
-        let out = format_file_detail(&overlay, None);
+        let overlay = make_overlay("src/lib.rs", changes);
+        let out = format_file_detail(&overlay, &[], None);
         assert!(
             out.contains("[ ] fn_unchanged"),
             "missing unchanged marker:\n{out}"
@@ -1085,22 +954,38 @@ mod tests {
     // 14. Function detail — correct name and content
     #[test]
     fn test_function_detail_found() {
-        let mut overlay = make_overlay(
-            "src/lib.rs",
-            vec![make_change("my_fn", ChangeType::BodyChanged)],
-        );
-        overlay.attributed_hunks = vec![(
-            "my_fn@42".to_string(),
-            vec![DiffLine {
-                line: None,
-                kind: DiffLineKind::Added,
-                content: "new code".to_string(),
-            }],
-        )];
+        let mut change = make_change("my_fn", ChangeType::BodyChanged);
+        change.lines = vec![line(DiffLineKind::Added, 43, "new code")];
+        let overlay = make_overlay("src/lib.rs", vec![change]);
         let out = format_function_detail(&overlay, "my_fn");
         assert!(out.contains("my_fn"), "missing fn name:\n{out}");
         assert!(out.contains("new code"), "missing diff content:\n{out}");
         assert!(!out.contains("not found"), "unexpected 'not found':\n{out}");
+    }
+
+    // 14b. Function detail — a bare name two types share is ambiguous; the
+    // qualified name, in either spelling, picks one.
+    #[test]
+    fn test_function_detail_qualified() {
+        let mut a = make_change("run", ChangeType::BodyChanged);
+        a.parent = "A".to_string();
+        a.lines = vec![line(DiffLineKind::Added, 3, "in A")];
+        let mut b = make_change("run", ChangeType::BodyChanged);
+        b.parent = "B".to_string();
+        b.lines = vec![line(DiffLineKind::Added, 9, "in B")];
+        let overlay = make_overlay("src/s.ts", vec![a, b]);
+        let out = format_function_detail(&overlay, "run");
+        assert!(
+            out.contains("ambiguous") && out.contains("A::run, B::run"),
+            "{out}"
+        );
+        for name in ["B::run", "B.run"] {
+            let out = format_function_detail(&overlay, name);
+            assert!(
+                out.contains("in B") && !out.contains("in A"),
+                "{name}:\n{out}"
+            );
+        }
     }
 
     // 15. Function detail — "not found" message
@@ -1151,49 +1036,5 @@ mod tests {
         assert!(out.contains("@alice"), "missing author:\n{out}");
         assert!(out.contains("[+]"), "missing marker:\n{out}");
         assert!(out.contains("foo"), "missing fn name:\n{out}");
-    }
-
-    // 18. count_insertions_deletions — correct counting
-    #[test]
-    fn test_count_insertions_deletions() {
-        let mut overlay = make_overlay("src/lib.rs", vec![]);
-        overlay.attributed_hunks = vec![
-            (
-                "fn_a".to_string(),
-                vec![
-                    DiffLine {
-                        line: None,
-                        kind: DiffLineKind::Added,
-                        content: "a".to_string(),
-                    },
-                    DiffLine {
-                        line: None,
-                        kind: DiffLineKind::Added,
-                        content: "b".to_string(),
-                    },
-                    DiffLine {
-                        line: None,
-                        kind: DiffLineKind::Removed,
-                        content: "c".to_string(),
-                    },
-                    DiffLine {
-                        line: None,
-                        kind: DiffLineKind::Context,
-                        content: "d".to_string(),
-                    },
-                ],
-            ),
-            (
-                "fn_b".to_string(),
-                vec![DiffLine {
-                    line: None,
-                    kind: DiffLineKind::Removed,
-                    content: "e".to_string(),
-                }],
-            ),
-        ];
-        let (ins, del) = count_insertions_deletions(&overlay);
-        assert_eq!(ins, 2, "insertions: {ins}");
-        assert_eq!(del, 2, "deletions: {del}");
     }
 }

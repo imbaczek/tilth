@@ -5,6 +5,10 @@ use std::fs;
 use std::path::Path;
 use tilth::cache::OutlineCache;
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn read(path: &Path, cache: &OutlineCache, budget: Option<u64>) -> String {
     tilth::run(
         path.to_str().unwrap(),
@@ -17,6 +21,10 @@ fn read(path: &Path, cache: &OutlineCache, budget: Option<u64>) -> String {
     .unwrap()
 }
 
+#[expect(
+    clippy::format_collect,
+    reason = "by design: the fixture generator favors a readable source template over allocation tuning"
+)]
 fn padding() -> String {
     (0..300)
         .map(|i| format!("// explanatory context {i}: {}\n", "detail ".repeat(12)))

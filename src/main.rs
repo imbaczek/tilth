@@ -26,7 +26,7 @@ struct Cli {
     #[arg(long)]
     mcp: bool,
 
-    /// Enable edit mode: hashline output + tilth_write tool.
+    /// Enable edit mode: hashline output + `tilth_write` tool.
     #[arg(long, conflicts_with_all = ["callers", "deps"])]
     edit: bool,
 
@@ -40,6 +40,10 @@ struct Cli {
 }
 
 #[derive(clap::Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "by design: independent user options or walk completeness flags are modeled independently"
+)]
 struct SearchOptions {
     /// Literal query; repeat for a batch (commas are not split). Max 20.
     #[arg(long = "query", short = 'q')]
@@ -152,8 +156,8 @@ struct SearchOptions {
 impl SearchOptions {
     fn merge(&mut self, options: Self) {
         self.queries.extend(options.queries);
-        self.select = options.select.or(self.select.take());
-        self.kind = options.kind.or(self.kind.take());
+        self.select = options.select.or_else(|| self.select.take());
+        self.kind = options.kind.or_else(|| self.kind.take());
         self.scope.extend(options.scope);
         self.respect_gitignore |= options.respect_gitignore;
         self.no_respect_gitignore |= options.no_respect_gitignore;
@@ -162,7 +166,7 @@ impl SearchOptions {
         self.full |= options.full;
         self.json |= options.json;
         self.expand = options.expand.or(self.expand);
-        self.glob = options.glob.or(self.glob.take());
+        self.glob = options.glob.or_else(|| self.glob.take());
         self.similarity_threshold = options.similarity_threshold.or(self.similarity_threshold);
         self.similarity_max_files = options.similarity_max_files.or(self.similarity_max_files);
         self.similarity_max_bytes = options.similarity_max_bytes.or(self.similarity_max_bytes);
@@ -213,13 +217,15 @@ impl SearchOptions {
         } else {
             None
         };
-        match conflict {
-            Some(message) => Err(clap::Error::raw(
-                clap::error::ErrorKind::ArgumentConflict,
-                message,
-            )),
-            None => Ok(()),
-        }
+        conflict.map_or_else(
+            || Ok(()),
+            |message| {
+                Err(clap::Error::raw(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    message,
+                ))
+            },
+        )
     }
 }
 
@@ -285,7 +291,7 @@ enum Command {
         /// MCP host to configure.
         host: String,
 
-        /// Enable edit mode (hashline output + tilth_write tool).
+        /// Enable edit mode (hashline output + `tilth_write` tool).
         #[arg(long)]
         edit: bool,
     },
@@ -404,8 +410,17 @@ enum Command {
     },
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: JSON objects and query arrays are constructed locally; single-failure branches check length before popping"
+)]
 fn main() {
     let mut cli = Cli::parse();
+    let launch_dir = tilth::config::launch_dir();
     if let Some(Command::Search { query, options }) = cli
         .command
         .take_if(|cmd| matches!(cmd, Command::Search { .. }))
@@ -417,11 +432,14 @@ fn main() {
         error.exit();
     }
 
+    let mut config = tilth::config::Config::from_env(tilth::config::env_var);
     if cli.search.respect_gitignore {
-        std::env::set_var("TILTH_RESPECT_GITIGNORE", "1");
+        config.walk.respect_gitignore = true;
     } else if cli.search.no_respect_gitignore {
-        std::env::set_var("TILTH_RESPECT_GITIGNORE", "0");
+        config.walk.respect_gitignore = false;
     }
+    config.overview &= !cli.no_overview;
+    let config = *config.install();
     configure_thread_pools();
 
     // Shell completions
@@ -429,10 +447,7 @@ fn main() {
         // clap_complete panics on writer errors; generate in memory first.
         let mut output = Vec::new();
         clap_complete::generate(shell, &mut Cli::command(), "tilth", &mut output);
-        emit_output(
-            &String::from_utf8(output).expect("completions are UTF-8"),
-            false,
-        );
+        emit_output(&String::from_utf8_lossy(&output), false);
         return;
     }
 
@@ -463,8 +478,12 @@ fn main() {
                     )
                     .exit();
                 }
-                let root =
-                    root.unwrap_or_else(|| std::env::current_dir().expect("current directory"));
+                let root = root.unwrap_or_else(|| {
+                    launch_dir
+                        .as_ref()
+                        .unwrap_or_else(|e| usage_exit(&e.to_string()))
+                        .clone()
+                });
                 let root = root.canonicalize().unwrap_or(root);
                 let mut args = serde_json::json!({
                     "root": root, "mode": mode, "full": full || cli.search.full,
@@ -512,9 +531,9 @@ fn main() {
                 match tilth::mcp::read_response_for_cli(&args, edit || cli.edit) {
                     Ok(response) => {
                         if json || cli.search.json {
-                            println!("{}", response.json());
+                            emit_output(&response.json().to_string(), false);
                         } else {
-                            emit_output(&response.text(), io::stdout().is_terminal());
+                            emit_output(&response.text(), stdout_is_terminal());
                         }
                     }
                     Err(error) => {
@@ -551,7 +570,13 @@ fn main() {
                     directories
                 };
                 let roots = if roots.is_empty() {
-                    vec![PathBuf::from(".")]
+                    vec![launch_dir
+                        .as_ref()
+                        .unwrap_or_else(|e| {
+                            tilth::diagnostic!("{e}");
+                            process::exit(1)
+                        })
+                        .clone()]
                 } else {
                     roots
                 };
@@ -591,7 +616,10 @@ fn main() {
                 if cli.search.scope.len() > 1 {
                     usage_exit("trace accepts one directory scope");
                 }
-                let root = std::env::current_dir().expect("current directory");
+                let root = launch_dir
+                    .as_ref()
+                    .unwrap_or_else(|e| usage_exit(&e.to_string()))
+                    .clone();
                 let scope = scope
                     .or_else(|| cli.search.scope.first().cloned())
                     .unwrap_or_else(|| PathBuf::from("."));
@@ -607,7 +635,7 @@ fn main() {
                         Ok(output),
                         &from,
                         json || cli.search.json,
-                        io::stdout().is_terminal(),
+                        stdout_is_terminal(),
                         budget.or(cli.search.budget),
                     ),
                     Err(error) => {
@@ -643,7 +671,7 @@ fn main() {
                     page,
                     budget.or(cli.search.budget),
                 ) {
-                    Ok(output) => emit_output(&output, io::stdout().is_terminal()),
+                    Ok(output) => emit_output(&output, stdout_is_terminal()),
                     Err(e) => {
                         tilth::diagnostic!("grok error: {e}");
                         process::exit(e.exit_code());
@@ -701,7 +729,7 @@ fn main() {
                     },
                     false,
                 ) {
-                    Ok(output) => emit_output(&output, io::stdout().is_terminal()),
+                    Ok(output) => emit_output(&output, stdout_is_terminal()),
                     Err(e) => {
                         tilth::diagnostic!("diff error: {e}");
                         process::exit(1);
@@ -714,9 +742,6 @@ fn main() {
 
     // MCP mode: JSON-RPC server
     if cli.mcp {
-        if cli.no_overview {
-            std::env::set_var("TILTH_NO_OVERVIEW", "1");
-        }
         // Pass --scope to MCP if it's not the default "."
         let mcp_scope = if scopes_are_default(&cli.search.scope) {
             None
@@ -729,14 +754,14 @@ fn main() {
             tilth::diagnostic!("mcp mode accepts only one --scope");
             process::exit(2);
         };
-        if let Err(e) = tilth::mcp::run(cli.edit, mcp_scope.as_deref()) {
+        if let Err(e) = tilth::mcp::run_configured(config, cli.edit, mcp_scope, launch_dir) {
             tilth::diagnostic!("mcp error: {e}");
             process::exit(1);
         }
         return;
     }
 
-    let is_tty = io::stdout().is_terminal();
+    let is_tty = stdout_is_terminal();
 
     // Map mode
     if cli.search.map {
@@ -746,7 +771,7 @@ fn main() {
             tilth::refuse_file_scope(scope, scope, FileScopeHint::Directory)
                 .unwrap_or_else(|e| usage_exit(&e));
         }
-        let output = run_for_scopes(&scopes, |scope| {
+        let output = run_query_for_scopes(&scopes, "--map", cli.search.budget, |scope| {
             std::fs::metadata(scope)
                 .map_err(|source| tilth::error::scope_io_error(scope, source))?;
             if cli.search.offset.is_some() || cli.search.limit.is_some() {
@@ -768,6 +793,10 @@ fn main() {
                 Ok(tilth::map::generate(scope, 3, cli.search.budget, &cache))
             }
         });
+        let output = output.unwrap_or_else(|e| {
+            tilth::diagnostic!("{e}");
+            process::exit(e.exit_code());
+        });
         let output = if cli.search.offset.is_some() || cli.search.limit.is_some() {
             tilth::finish_paged_output(&output, cli.search.budget)
         } else {
@@ -785,7 +814,10 @@ fn main() {
         if cli.search.expand.is_some_and(|n| n > 0) {
             usage_exit("literal batches and projections do not expand source; use --expand=0");
         }
-        let root = std::env::current_dir().expect("current directory");
+        let root = launch_dir
+            .as_ref()
+            .unwrap_or_else(|e| usage_exit(&e.to_string()))
+            .clone();
         let mut args = serde_json::json!({"root":root,"kind":cli.search.kind.as_deref().unwrap_or("symbol"),"full":cli.search.full});
         for (key, value) in cli.search.similarity_args().as_object().unwrap() {
             args[key] = value.clone();
@@ -827,16 +859,18 @@ fn main() {
                 &args
                     .get("query")
                     .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        args["queries"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .filter_map(serde_json::Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                    }),
+                    .map_or_else(
+                        || {
+                            args["queries"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        },
+                        str::to_owned,
+                    ),
                 cli.search.json,
                 is_tty,
                 cli.search.budget,
@@ -853,14 +887,12 @@ fn main() {
     }
 
     // CLI mode: single query
-    let query = if let Some(q) = cli.query {
-        q
-    } else {
+    let query = cli.query.unwrap_or_else(|| {
         tilth::diagnostic!(
             "usage: tilth <query> [--scope PATH_OR_GLOB] [--section N-M] [--budget N]"
         );
         process::exit(3);
-    };
+    });
 
     let cache = tilth::cache::OutlineCache::new();
     let scopes = resolve_scopes(&cli.search.scope);
@@ -904,7 +936,7 @@ fn main() {
                 cli.search.full,
                 (
                     cli.search.offset.unwrap_or(0),
-                    cli.search.limit.map(|limit| limit.get()),
+                    cli.search.limit.map(std::num::NonZero::get),
                 ),
             )
         });
@@ -978,9 +1010,10 @@ fn main() {
         cli.search.glob.as_deref(),
         &similarity_args,
         cli.search.offset.unwrap_or(0),
-        cli.search
-            .limit
-            .map_or(if cli.search.full { 100 } else { 10 }, |v| v.get()),
+        cli.search.limit.map_or(
+            if cli.search.full { 100 } else { 10 },
+            std::num::NonZero::get,
+        ),
         cli.search.budget,
     );
     emit_result(result, &query, cli.search.json, is_tty, cli.search.budget);
@@ -1024,7 +1057,7 @@ fn resolve_query_path(query: &str, scope: &Path) -> PathBuf {
         return scoped;
     }
 
-    let cwd_path = std::env::current_dir().unwrap_or_default().join(query);
+    let cwd_path = tilth::config::launch_dir().unwrap_or_default().join(query);
     if cwd_path.exists() {
         return cwd_path;
     }
@@ -1032,24 +1065,10 @@ fn resolve_query_path(query: &str, scope: &Path) -> PathBuf {
     scoped
 }
 
-fn run_for_scopes<F>(scopes: &[PathBuf], mut run: F) -> String
-where
-    F: FnMut(&Path) -> Result<String, tilth::error::TilthError>,
-{
-    if scopes.len() == 1 {
-        return run(&scopes[0]).unwrap_or_else(|e| e.to_string());
-    }
-
-    scopes
-        .iter()
-        .map(|scope| {
-            let output = run(scope).unwrap_or_else(|e| e.to_string());
-            format!("# Scope: {}\n\n{output}", scope.display())
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n---\n")
-}
-
+#[expect(
+    clippy::expect_used,
+    reason = "by design: JSON objects and query arrays are constructed locally; single-failure branches check length before popping"
+)]
 fn run_query_for_scopes<F>(
     scopes: &[PathBuf],
     query: &str,
@@ -1110,18 +1129,31 @@ fn apply_optional_budget(output: String, budget: Option<u64>) -> String {
 
 /// Canonicalize `--scope`, refusing a file the same way the MCP tools do.
 /// A path that does not exist passes through unchanged, as before.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "by design: this boundary consumes its input consistently with sibling request helpers"
+)]
 fn cli_scope(raw: PathBuf, hint: FileScopeHint) -> Result<PathBuf, String> {
     let scope = raw.canonicalize().unwrap_or_else(|_| raw.clone());
     tilth::refuse_file_scope(&raw, &scope, hint)?;
+    if !scope.is_dir() {
+        return Err(
+            tilth::error::scope_io_error(&scope, std::io::ErrorKind::NotFound.into()).to_string(),
+        );
+    }
     Ok(scope)
 }
 
 /// Report a usage error and exit with the invalid-input code.
 fn usage_exit(msg: &str) -> ! {
-    eprintln!("{msg}");
+    tilth::diagnostic!("{msg}");
     process::exit(3);
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "by design: JSON objects and query arrays are constructed locally; single-failure branches check length before popping"
+)]
 fn emit_result(
     result: Result<String, tilth::error::TilthError>,
     query: &str,
@@ -1153,6 +1185,10 @@ fn emit_result(
 }
 
 /// Write output to stdout. When TTY and output is long, pipe through $PAGER.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: the CLI writes responses through this one stdout sink"
+)]
 fn emit_output(output: &str, is_tty: bool) {
     let line_count = output.lines().count();
     let term_height = terminal_height();
@@ -1186,8 +1222,10 @@ fn emit_output(output: &str, is_tty: bool) {
     // but the search-result footer (e.g. `(~507 tokens)`) and a few other
     // paths do not — guard at the sink rather than auditing every formatter.
     if let Err(error) = tilth::output::write_output(&mut io::stdout().lock(), output) {
-        tilth::diagnostic!("output error: {error}");
-        process::exit(1);
+        if error.kind() != io::ErrorKind::BrokenPipe {
+            tilth::diagnostic!("output error: {error}");
+            process::exit(1);
+        }
     }
 }
 
@@ -1200,7 +1238,7 @@ fn terminal_height() -> usize {
     if let Some((_, terminal_size::Height(h))) = terminal_size::terminal_size() {
         return h as usize;
     }
-    if let Ok(lines) = std::env::var("LINES") {
+    if let Some(lines) = tilth::config::env_var("LINES") {
         if let Ok(h) = lines.parse::<usize>() {
             return h;
         }
@@ -1214,12 +1252,10 @@ fn terminal_height() -> usize {
 /// This matters for long-lived MCP sessions where back-to-back searches
 /// can sustain high CPU (see #27).
 fn configure_thread_pools() {
-    let num_threads = std::env::var("TILTH_THREADS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(2, 6))
-        });
+    let num_threads = tilth::config::Config::current()
+        .walk
+        .threads
+        .map_or(0, std::num::NonZeroUsize::get);
 
     rayon::ThreadPoolBuilder::new()
         .num_threads(num_threads)
@@ -1242,7 +1278,7 @@ fn compute_expand(cli_expand: Option<usize>, cli_full: bool) -> usize {
     /// `--budget` already bounds output, but `expand=usize::MAX` makes tilth
     /// compute the expanded source for every match before truncating —
     /// wasted parsing + rendering on pathological queries. 50 is well above
-    /// any practical "show me everything that matters" case (MAX_MATCHES is
+    /// any practical "show me everything that matters" case (`MAX_MATCHES` is
     /// 10 for symbol search anyway).
     const FULL_EXPAND_CAP: usize = 50;
     match (cli_expand, cli_full) {
@@ -1250,6 +1286,14 @@ fn compute_expand(cli_expand: Option<usize>, cli_full: bool) -> usize {
         (None, true) => FULL_EXPAND_CAP,
         (None, false) => 0,
     }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: the CLI probes stdout only to choose presentation"
+)]
+fn stdout_is_terminal() -> bool {
+    io::stdout().is_terminal()
 }
 
 #[cfg(test)]

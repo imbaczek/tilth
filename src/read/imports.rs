@@ -198,7 +198,7 @@ fn tsconfig_candidate(path: &Path) -> Option<PathBuf> {
     if !path.is_dir() {
         return None;
     }
-    if let Ok(package) = fs::read_to_string(path.join("package.json")) {
+    if let Ok(package) = crate::read::source::text(&path.join("package.json")) {
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(&package) {
             if let Some(name) = json.get("tsconfig").and_then(|value| value.as_str()) {
                 if let Some(found) = tsconfig_candidate(&path.join(name)) {
@@ -227,7 +227,10 @@ pub(crate) fn js_import_bindings(text: &str) -> Vec<(String, String)> {
     if let Some(start) = clause.find('{') {
         if let Some(end) = clause[start + 1..].find('}') {
             for item in clause[start + 1..start + 1 + end].split(',') {
-                let item = item.trim().strip_prefix("type ").unwrap_or(item.trim());
+                let item = item
+                    .trim()
+                    .strip_prefix("type ")
+                    .unwrap_or_else(|| item.trim());
                 let mut words = item.split_whitespace();
                 if let Some(imported) = words.next() {
                     let local = if words.next() == Some("as") {
@@ -296,7 +299,10 @@ pub(crate) fn js_export_bindings(text: &str) -> Vec<(String, String)> {
     text[start + 1..end]
         .split(',')
         .filter_map(|item| {
-            let item = item.trim().strip_prefix("type ").unwrap_or(item.trim());
+            let item = item
+                .trim()
+                .strip_prefix("type ")
+                .unwrap_or_else(|| item.trim());
             let mut words = item.split_whitespace();
             let local = words.next()?;
             let exported = if words.next() == Some("as") {
@@ -347,14 +353,11 @@ pub(crate) fn js_module_sources(content: &str, lang: Lang) -> Vec<(String, bool)
         let value = raw.trim_matches(['\'', '"']);
         if !value.is_empty() {
             let reexport = statement.kind() == "export_statement"
-                || statement
-                    .utf8_text(content.as_bytes())
-                    .ok()
-                    .is_some_and(|text| {
-                        js_import_bindings(text)
-                            .iter()
-                            .any(|(local, _)| locally_exported.contains(local))
-                    });
+                || statement.utf8_text(content.as_bytes()).is_ok_and(|text| {
+                    js_import_bindings(text)
+                        .iter()
+                        .any(|(local, _)| locally_exported.contains(local))
+                });
             result.push((value.to_string(), reexport));
         }
     }
@@ -454,7 +457,7 @@ pub(crate) fn js_module_sources_from_file(path: &Path, lang: Lang) -> Vec<(Strin
             return cached.2.as_ref().clone();
         }
     }
-    let Ok(content) = fs::read_to_string(path) else {
+    let Ok(content) = crate::read::source::text(path) else {
         return Vec::new();
     };
     let sources = if content.contains("import")
@@ -491,7 +494,7 @@ fn tsconfig_json(path: &Path) -> Option<Arc<serde_json::Value>> {
             return Some(Arc::clone(&cached.2));
         }
     }
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = crate::read::source::text(path).ok()?;
     let parsed = Arc::new(serde_json::from_str(&strip_json_comments(&raw)).ok()?);
     cache.insert(
         path.to_path_buf(),

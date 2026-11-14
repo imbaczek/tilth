@@ -5,6 +5,10 @@
 use std::fs::OpenOptions;
 use std::process::{Command, Stdio};
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn full() -> std::fs::File {
     OpenOptions::new().write(true).open("/dev/full").unwrap()
 }

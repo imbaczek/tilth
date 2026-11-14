@@ -109,6 +109,10 @@ fn atomic_write(path: &std::path::Path, content: &str) -> Result<(), String> {
         .map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "by design: serde_json::Value contains only JSON-serializable values"
+)]
 fn write_json_config(host_info: &HostInfo, edit: bool) -> Result<(), String> {
     let servers_key = match host_info.format {
         ConfigFormat::Json { servers_key } | ConfigFormat::JsonLocal { servers_key } => servers_key,
@@ -116,7 +120,7 @@ fn write_json_config(host_info: &HostInfo, edit: bool) -> Result<(), String> {
     };
 
     let mut config: Value = if host_info.path.exists() {
-        let raw = fs::read_to_string(&host_info.path)
+        let raw = crate::read::source::text(&host_info.path)
             .map_err(|e| format!("failed to read {}: {e}", host_info.path.display()))?;
         serde_json::from_str(&raw)
             .map_err(|e| format!("invalid JSON in {}: {e}", host_info.path.display()))?
@@ -152,7 +156,7 @@ fn write_toml_config(host_info: &HostInfo, edit: bool) -> Result<(), String> {
     );
 
     let existing = if host_info.path.exists() {
-        fs::read_to_string(&host_info.path)
+        crate::read::source::text(&host_info.path)
             .map_err(|e| format!("failed to read {}: {e}", host_info.path.display()))?
     } else {
         String::new()
@@ -300,6 +304,10 @@ struct HostInfo {
     note: Option<&'static str>,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn resolve_host(host: &str) -> Result<HostInfo, String> {
     let home = home_dir()?;
 

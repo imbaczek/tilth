@@ -108,12 +108,11 @@ mod tests {
     /// checkout"), serialized via the crate-wide `CWD_LOCK` because cwd is
     /// process-global state shared with the diff module's own tests.
     fn run_tool_diff_in(cwd: &Path, args: &serde_json::Value) -> Result<String, String> {
-        let _lock = crate::diff::CWD_LOCK.lock().unwrap();
-        let prev = std::env::current_dir().unwrap();
-        std::env::set_current_dir(cwd).unwrap();
-        let result = tool_diff(args);
-        std::env::set_current_dir(&prev).unwrap();
-        result
+        let mut args = args.clone();
+        if args.get("root").is_none() {
+            args["root"] = serde_json::json!(cwd);
+        }
+        tool_diff(&args)
     }
 
     #[test]

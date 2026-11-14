@@ -2,6 +2,10 @@ use std::fmt::Write as _;
 use std::fs;
 use std::process::{Command, Output};
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn run(root: &std::path::Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_tilth"))
         .current_dir(root)
@@ -10,6 +14,14 @@ fn run(root: &std::path::Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn success(root: &std::path::Path, args: &[&str]) -> String {
     let output = run(root, args);
     assert!(
@@ -20,6 +32,10 @@ fn success(root: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let mut content = String::from("# Root\n");

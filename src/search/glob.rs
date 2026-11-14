@@ -150,13 +150,17 @@ fn file_preview(path: &Path) -> Option<String> {
 /// 512 bytes marks binary.
 fn is_binary_file(path: &Path) -> bool {
     use std::io::Read;
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(Some(mut file)) = tilth_core::source::OpenFile::open(path) else {
         return false;
     };
     // A bare read() may legally return fewer than 512 bytes before EOF;
     // take + read_to_end retries until the cap or EOF, guaranteeing the window.
     let mut head = Vec::with_capacity(512);
-    if file.take(512).read_to_end(&mut head).is_err() {
+    if file
+        .reader()
+        .and_then(|reader| reader.take(512).read_to_end(&mut head))
+        .is_err()
+    {
         return false;
     }
     crate::lang::detection::is_binary(&head)

@@ -126,6 +126,10 @@ fn nested_rust_context(
     }
     false
 }
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: graph construction excludes declarations without exact source spans"
+)]
 fn rust_context(node: &Declaration) -> (Vec<String>, Option<String>) {
     let (start, end) = node.span.unwrap();
     let mut current = node
@@ -373,6 +377,10 @@ fn index_sources(
     SourceIndex { chunks, cfg_files }
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: graph construction excludes declarations without exact source spans"
+)]
 fn collect_calls(
     mut chunks: Vec<SourceChunk>,
     graph: &mut Graph,
@@ -458,6 +466,10 @@ fn collect_calls(
     pending
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn resolve_calls(
     graph: &mut Graph,
     pending: Vec<PendingCall>,
@@ -779,6 +791,14 @@ fn walk_graph(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "by design: preserve the shared fallible rendering interface used by callers"
+)]
 fn render_graph(mut graph: Graph, scope: &Path, request: Request<'_>) -> Result<String, String> {
     let global_issues = graph.issues.clone();
     let start_ids = resolve(&graph, request.from, scope);

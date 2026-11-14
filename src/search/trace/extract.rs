@@ -10,6 +10,10 @@ pub(super) struct Call {
     pub concerns: Vec<&'static str>,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 pub(super) fn calls(parsed: &ParsedFile) -> (Vec<Call>, Vec<String>) {
     let bindings = if parsed.lang == Lang::Rust {
         RustBindings::new(parsed)
@@ -125,6 +129,10 @@ pub(super) fn calls(parsed: &ParsedFile) -> (Vec<Call>, Vec<String>) {
 #[derive(Default)]
 struct RustBindings(std::collections::HashMap<String, Vec<(usize, usize)>>);
 impl RustBindings {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+    )]
     fn new(parsed: &ParsedFile) -> Self {
         fn names(node: tree_sitter::Node<'_>, source: &str) -> Vec<String> {
             crate::lang::walk::named_descendants(node)
@@ -208,7 +216,7 @@ impl RustBindings {
                                 let end = parent
                                     .child_by_field_name("consequence")
                                     .or_else(|| parent.child_by_field_name("body"))
-                                    .map_or(parent.end_byte(), |n| n.end_byte());
+                                    .map_or_else(|| parent.end_byte(), |n| n.end_byte());
                                 add(pattern, node.end_byte(), end);
                                 break;
                             }

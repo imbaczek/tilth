@@ -9,6 +9,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 pub(crate) fn run(
     queries: &[String],
     kind: &str,
@@ -62,6 +70,7 @@ pub(crate) fn run(
         if lower_bound {
             header.push_str("\n> Results may be incomplete: some eligible work was skipped.");
         }
+        header.push_str(&super::skipped_large_note(&result));
         for error in &result.scope_errors {
             let _ = write!(
                 header,

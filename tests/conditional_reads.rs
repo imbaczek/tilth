@@ -1,6 +1,10 @@
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn cli(root: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_tilth"))
         .current_dir(root)
@@ -8,6 +12,10 @@ fn cli(root: &std::path::Path, args: &[&str]) -> std::process::Output {
         .output()
         .unwrap()
 }
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn cli_json(root: &std::path::Path, args: &[&str]) -> Value {
     let output = cli(root, args);
     assert!(
@@ -18,6 +26,10 @@ fn cli_json(root: &std::path::Path, args: &[&str]) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn cli_tags_round_trip_across_processes_without_changing_default_output() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.rs"), "fn alpha() {}\n").unwrap();
@@ -61,6 +73,10 @@ struct Server {
     id: u64,
 }
 impl Server {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+    )]
     fn new(root: &std::path::Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_tilth"))
             .args(["--mcp", "--no-overview", "--edit", "--scope"])
@@ -81,6 +97,14 @@ impl Server {
         server.request("initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}));
         server
     }
+    #[expect(
+        clippy::unwrap_used,
+        reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+    )]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "by design: this boundary consumes its input consistently with sibling request helpers"
+    )]
     fn request(&mut self, method: &str, params: Value) -> Value {
         self.id += 1;
         writeln!(
@@ -100,6 +124,10 @@ impl Server {
             }
         }
     }
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "by design: this boundary consumes its input consistently with sibling request helpers"
+    )]
     fn read(&mut self, args: Value) -> Value {
         self.request("tools/call", json!({"name":"tilth_read","arguments":args}))
     }

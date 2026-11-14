@@ -1,6 +1,10 @@
 use std::path::Path;
 use std::process::Command;
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn run(root: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_tilth"))
         .current_dir(root)
@@ -8,6 +12,14 @@ fn run(root: &Path, args: &[&str]) -> std::process::Output {
         .output()
         .unwrap()
 }
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn output(root: &Path, args: &[&str]) -> String {
     let result = run(root, args);
     assert!(
@@ -17,6 +29,10 @@ fn output(root: &Path, args: &[&str]) -> String {
     );
     String::from_utf8(result.stdout).unwrap()
 }
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.rs"), "fn search_collected() {}\nfn caller() { search_collected(); }\n// the little brown fox sleeps\n").unwrap();
@@ -233,6 +249,10 @@ fn exact_filename_stem_suppresses_fuzzy_suggestions_per_query() {
     assert!(!binary.contains("Similar suggestions"), "{binary}");
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn assert_final_token_summary(output: &str) {
     let output = output.trim_end_matches('\n');
     let (body, footer) = output.rsplit_once("\n\n(").expect("final token summary");

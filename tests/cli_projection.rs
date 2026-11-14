@@ -1,4 +1,8 @@
 use std::process::Command;
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn run(root: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_tilth"))
         .current_dir(root)
@@ -7,6 +11,10 @@ fn run(root: &std::path::Path, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn repeated_queries_projections_and_parent_options() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -72,6 +80,10 @@ fn repeated_queries_projections_and_parent_options() {
     }
 }
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn projection_pages_filter_before_offset_and_keep_partial_scope_errors() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -133,6 +145,10 @@ fn cli_json_and_navigation_are_preserved() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn file_scopes_and_same_line_signatures_keep_identity() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.rs"), "fn foo() {} fn bar() {}\n").unwrap();
@@ -154,6 +170,10 @@ fn file_scopes_and_same_line_signatures_keep_identity() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn signature_projections_keep_full_headers_and_report_parser_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let params = (0..30)

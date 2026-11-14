@@ -1,4 +1,9 @@
+use std::fmt::Write as _;
 use std::process::Command;
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn run(root: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_tilth"))
         .current_dir(root)
@@ -7,6 +12,14 @@ fn run(root: &std::path::Path, args: &[&str]) -> std::process::Output {
         .output()
         .unwrap()
 }
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn text(out: std::process::Output) -> String {
     assert!(
         out.status.success(),
@@ -111,6 +124,10 @@ fn generated_and_generic_lisp_calls_report_their_limits() {
     );
 }
 #[test]
+#[expect(
+    clippy::format_collect,
+    reason = "by design: the fixture generator favors a readable source template over allocation tuning"
+)]
 fn output_budget_json_and_validation() {
     let dir = tempfile::tempdir().unwrap();
     let source = format!(
@@ -255,7 +272,7 @@ fn a_proven_path_does_not_warn_about_unrelated_branches_or_languages() {
         "fn start() { end(); unknown(); }\nfn end() {}\n",
     )
     .unwrap();
-    std::fs::write(dir.path().join("large.rs"), "x".repeat(500001)).unwrap();
+    std::fs::write(dir.path().join("large.rs"), "x".repeat(500_001)).unwrap();
     let out = text(run(dir.path(), &["start", "--to", "end"]));
     assert!(
         out.contains("Path found") && !out.contains("Results may be incomplete"),
@@ -270,7 +287,7 @@ fn rust_binding_index_handles_large_blocks_and_receiver_names_separately() {
     let dir = tempfile::tempdir().unwrap();
     let mut source = String::from("fn target() {}\nfn stress() { target();\n");
     for i in 0..3000 {
-        source.push_str(&format!("let target=||{{}}; let value{i}=0; target();\n"));
+        let _ = writeln!(source, "let target=||{{}}; let value{i}=0; target();");
     }
     source.push_str("}\nstruct A; impl A { fn target(&self) {} fn method(&self,target:fn()) { self.target(); } }\n");
     std::fs::write(dir.path().join("a.rs"), source).unwrap();
@@ -423,7 +440,7 @@ fn typescript_receivers_disambiguate_this_super_static_and_instances() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("a.ts"),
-        r#"
+        r"
 class Base { method() {} static ping() {} }
 class Other { method() {} static ping() {} }
 class Child extends Base {
@@ -434,7 +451,7 @@ class Child extends Base {
 function instance() { const child = new Child(); child.method(); }
 function typed(child: Child) { child.method(); }
 function directStatic() { Child.ping(); }
-"#,
+",
     )
     .unwrap();
     for (from, to) in [
@@ -462,14 +479,14 @@ fn typescript_unknown_shadowed_and_wrong_dispatch_receivers_do_not_fabricate_edg
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("a.ts"),
-        r#"
+        r"
 class Target { method() {} static ping() {} }
 function unknown(value: any) { value.method(); }
 function shadowed(Target: any) { Target.ping(); }
 function wrongStatic() { Target.method(); }
 function wrongInstance() { const value = new Target(); value.ping(); }
 class Nested { start() { function callback() { this.method(); } } method() {} }
-"#,
+",
     )
     .unwrap();
     for name in [
@@ -499,13 +516,13 @@ fn typescript_import_aliases_namespace_and_reexports_resolve_within_scope() {
     .unwrap();
     std::fs::write(
         dir.path().join("app.ts"),
-        r#"
+        r"
 import { Renamed as Alias } from './barrel.js';
 import * as ns from './base.js';
 function named() { Alias.ping(); }
 function namespaced() { ns.Base.ping(); }
 class Child extends Alias { start() { super.method(); } }
-"#,
+",
     )
     .unwrap();
     for (from, to) in [
@@ -523,14 +540,14 @@ fn javascript_shadowing_accessors_and_reassignments_are_not_method_edges() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("a.js"),
-        r#"
+        r"
 class Target { method() {} static ping() {} get factory() { return () => {}; } }
 class Other { method() {} }
 function shadowed(Target) { Target.ping(); }
 function destructured({Target}) { Target.ping(); }
 function reassigned() { let x = new Target(); x = new Other(); x.method(); }
 function getter() { const x = new Target(); x.factory(); }
-"#,
+",
     )
     .unwrap();
     for name in ["shadowed", "destructured", "reassigned", "getter"] {
@@ -597,7 +614,7 @@ fn typescript_callbacks_are_callers_without_registration_edges() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("a.ts"),
-        r#"
+        r"
 class Zone { static run() {} }
 function register() {
   it('first', () => { Zone.run(); });
@@ -605,7 +622,7 @@ function register() {
 }
 const direct = () => { Zone.run(); };
 function invoke() { direct(); }
-"#,
+",
     )
     .unwrap();
     let out = text(run(
@@ -639,12 +656,12 @@ function invoke() { direct(); }
 #[test]
 fn callback_this_is_lexical_only_in_arrows_and_same_line_callbacks_are_distinct() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("a.ts"), r#"
+    std::fs::write(dir.path().join("a.ts"), r"
 class Target {
   method() {}
   register() { it('same', () => this.method()); it('same', () => this.method()); it('dynamic', function () { this.method(); }); }
 }
-"#).unwrap();
+").unwrap();
     let out = text(run(
         dir.path(),
         &["Target::method", "--direction", "callers", "--depth", "1"],
@@ -672,13 +689,13 @@ fn callback_bindings_are_lexical_and_do_not_leak_to_other_functions() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("a.js"),
-        r#"
+        r"
 function target() {}
 function local() { const cb = () => target(); cb(); }
 function outside() { cb(); hidden(); }
 const named = function hidden() { target(); };
 function shadowed(cb) { cb(); }
-"#,
+",
     )
     .unwrap();
     for name in ["outside", "shadowed"] {
@@ -700,11 +717,11 @@ fn callback_tdz_is_unresolved_and_duplicate_named_callbacks_have_distinct_labels
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("a.ts"),
-        r#"
+        r"
 function target() {}
 function later() { cb(); const cb = () => target(); }
 function blocks() { {const cb = () => target(); cb();} {const cb = () => target(); cb();} }
-"#,
+",
     )
     .unwrap();
     let out = text(run(
@@ -795,11 +812,11 @@ fn object_literal_this_and_reassigned_class_bindings_do_not_inherit_outer_class_
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("a.js"),
-        r#"
+        r"
 class Outer { method() {} start() { const object = { invoke() { this.method(); } }; } }
 class Target { static ping() {} }
 function reassigned() { Target = other; Target.ping(); }
-"#,
+",
     )
     .unwrap();
     for name in ["Outer::start", "reassigned"] {

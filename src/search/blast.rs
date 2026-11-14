@@ -1,12 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::edit::Edit;
-use crate::lang::detect_file_type;
-use crate::lang::outline::get_outline_entries;
-use crate::search::callers::{find_callers_batch, CallerMatch};
-use crate::types::{is_test_file, FileType, OutlineEntry, OutlineKind};
+use crate::format::noun;
+use tilth_core::lang::detect_file_type_with_content;
+use tilth_core::lang::outline::get_outline_entries;
+use tilth_core::search::callers::find_callers_batch;
+use tilth_core::search::walk::{Walk, WalkConfig};
+use tilth_core::types::{is_test_file, FileType, OutlineEntry, OutlineKind};
 
 pub(crate) struct TouchedSymbol {
     name: String,
@@ -66,11 +68,12 @@ pub(crate) fn blast_radius(
     path: &Path,
     edits: &[Edit],
     scope: &Path,
-    bloom: &crate::index::bloom::BloomFilterCache,
+    bloom: &tilth_core::index::bloom::BloomFilterCache,
+    walk: WalkConfig,
 ) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = tilth_core::source::read_source(path).ok().flatten()?;
 
-    let FileType::Code(lang) = detect_file_type(path) else {
+    let FileType::Code(lang) = detect_file_type_with_content(path, &content) else {
         return None;
     };
 
@@ -82,101 +85,188 @@ pub(crate) fn blast_radius(
 
     let symbol_names: HashSet<String> = touched.iter().map(|t| t.name.clone()).collect();
 
-    let callers = find_callers_batch(
+    // Calls from the edited file itself are not part of its blast radius.
+    // The walk counts every call site toward its bound, so the bound is
+    // raised by the file's own calls: it then stops after `BLAST_STOP_AFTER`
+    // sites of other files, wherever in the walk the edited file comes.
+    // The scope is canonical too, so the walk names the edited file as
+    // `canonical` even through a symlinked scope (`/tmp` on macOS).
+    let canonical = path.canonicalize().ok()?;
+    let scope = &scope.canonicalize().ok()?;
+    let own_calls: usize = find_callers_batch(
         &symbol_names,
-        scope,
+        Walk::new(&canonical, walk),
         bloom,
         None,
-        crate::search::callers::BATCH_EARLY_QUIT,
+        |s| s.len(),
+    )
+    .ok()?
+    .per_file
+    .iter()
+    .sum();
+    let walked = find_callers_batch(
+        &symbol_names,
+        Walk::new(scope, walk),
+        bloom,
+        Some(BLAST_STOP_AFTER + own_calls),
+        |sites| {
+            let mut file = FileCallers::default();
+            for (symbol, m) in sites {
+                if m.path == canonical {
+                    continue;
+                }
+                if is_test_file(&m.path) {
+                    file.test_path.get_or_insert_with(|| m.path.clone());
+                    file.tests += 1;
+                    continue;
+                }
+                let entry = file.by_symbol.entry(symbol).or_default();
+                entry.total += 1;
+                if entry.first.len() < PROD_CALLERS_LISTED {
+                    entry.first.push((m.path, m.line, m.calling_function));
+                }
+            }
+            file
+        },
     )
     .ok()?;
+    let files = walked.per_file;
+    // The edited file was left out on purpose, not for its size.
+    let mut skipped_large = walked.skipped_large;
+    skipped_large.retain(|p| *p != canonical);
 
-    let canonical = path.canonicalize().ok()?;
-    let callers: Vec<(String, CallerMatch)> = callers
-        .into_iter()
-        .filter(|(_, m)| m.path != canonical)
-        .collect();
-
-    if callers.is_empty() {
+    if files.iter().all(|f| f.by_symbol.is_empty() && f.tests == 0) && skipped_large.is_empty() {
         return None;
     }
 
-    Some(format_blast_radius(&touched, &callers, scope))
+    // A file skipped for size may hold callers the counts miss.
+    let mut out = format_blast_radius(&touched, &files, walked.reached_bound, scope);
+    let held = crate::search::names_phrase(symbol_names.iter().map(String::as_str));
+    if let Some(sentence) = crate::search::skipped_files_note(&skipped_large, &held, scope) {
+        out.push_str("> ");
+        out.push_str(&sentence);
+        out.push('\n');
+    }
+    Some(out)
 }
 
+/// Call sites after which a blast walk stops. Blast runs on every write
+/// that touches a definition, so it must stay fast on a huge tree; past
+/// this many sites its counts are labelled lower bounds.
+pub(crate) const BLAST_STOP_AFTER: usize = 50;
+
+/// `n` as a count, prefixed "at least" when the walk stopped early.
+fn lower_bound(n: usize, partial: bool) -> String {
+    if partial {
+        format!("at least {n}")
+    } else {
+        n.to_string()
+    }
+}
+
+/// Production callers listed per symbol before the rest are counted.
+const PROD_CALLERS_LISTED: usize = 8;
+/// Test files named in the test summary before the rest are counted.
+const TEST_FILES_LISTED: usize = 5;
+
+/// One file's calls to the touched symbols: production calls counted per
+/// symbol with the first few kept, test calls counted.
+#[derive(Default)]
+struct FileCallers {
+    by_symbol: HashMap<String, SymbolCallers>,
+    /// Set when the file is a test file with at least one call.
+    test_path: Option<PathBuf>,
+    tests: usize,
+}
+
+#[derive(Default)]
+struct SymbolCallers {
+    total: usize,
+    /// (path, line, calling function) of the first calls, by line.
+    first: Vec<(PathBuf, u32, String)>,
+}
+
+/// `files` come in path order, so a symbol's listed callers are its first
+/// by (path, line). `partial` says the walk stopped at `BLAST_STOP_AFTER`,
+/// so every count is a lower bound.
 fn format_blast_radius(
     touched: &[TouchedSymbol],
-    callers: &[(String, CallerMatch)],
+    files: &[FileCallers],
+    partial: bool,
     scope: &Path,
 ) -> String {
     let mut out = String::from("\n── blast radius ──\n");
-
-    // Group callers by symbol name, split into prod and test.
-    let mut by_symbol: HashMap<&str, (Vec<&CallerMatch>, Vec<&CallerMatch>)> = HashMap::new();
-    for (sym, m) in callers {
-        let entry = by_symbol.entry(sym.as_str()).or_default();
-        if is_test_file(&m.path) {
-            entry.1.push(m);
-        } else {
-            entry.0.push(m);
-        }
-    }
+    let rel = |p: &Path| p.strip_prefix(scope).unwrap_or(p).display().to_string();
 
     // Emit per-symbol prod callers in touched order (preserves definition order).
     for ts in touched {
-        let Some((prod, _)) = by_symbol.get(ts.name.as_str()) else {
-            continue;
-        };
-        if prod.is_empty() {
+        let total: usize = files
+            .iter()
+            .filter_map(|f| f.by_symbol.get(&ts.name))
+            .map(|c| c.total)
+            .sum();
+        if total == 0 {
+            // The walk stopped before it may have reached this symbol's
+            // callers; no line would read as "no callers".
+            if partial {
+                let _ = writeln!(
+                    out,
+                    "{}: callers not counted (the search stopped at {BLAST_STOP_AFTER} call sites)",
+                    ts.name
+                );
+            }
             continue;
         }
 
         let _ = writeln!(
             out,
-            "{}: {} caller{}",
+            "{}: {} {}",
             ts.name,
-            prod.len(),
-            if prod.len() == 1 { "" } else { "s" }
+            lower_bound(total, partial),
+            noun(total, "caller", "callers")
         );
 
-        for m in prod.iter().take(8) {
-            let rel = m
-                .path
-                .strip_prefix(scope)
-                .unwrap_or(&m.path)
-                .display()
-                .to_string();
-            let _ = writeln!(out, "  {}:{}  {}", rel, m.line, m.calling_function);
+        let listed = files
+            .iter()
+            .filter_map(|f| f.by_symbol.get(&ts.name))
+            .flat_map(|c| c.first.iter())
+            .take(PROD_CALLERS_LISTED);
+        for (path, line, calling_function) in listed {
+            let _ = writeln!(out, "  {}:{}  {}", rel(path), line, calling_function);
         }
 
-        if prod.len() > 8 {
-            let _ = writeln!(out, "  ... and {} more", prod.len() - 8);
-        }
-    }
-
-    // Test summary — group all test callers by file, across all symbols.
-    let mut test_counts: HashMap<String, usize> = HashMap::new();
-    for (_, m) in callers {
-        if is_test_file(&m.path) {
-            let rel = m
-                .path
-                .strip_prefix(scope)
-                .unwrap_or(&m.path)
-                .display()
-                .to_string();
-            *test_counts.entry(rel).or_insert(0) += 1;
+        if total > PROD_CALLERS_LISTED {
+            let more = lower_bound(total - PROD_CALLERS_LISTED, partial);
+            let _ = writeln!(out, "  ... and {more} more");
         }
     }
 
-    if !test_counts.is_empty() {
-        let mut files: Vec<(&String, usize)> = test_counts.iter().map(|(k, &v)| (k, v)).collect();
-        files.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    // Test summary — test files by how many calls they make, across all symbols.
+    let mut test_files: Vec<(String, usize)> = files
+        .iter()
+        .filter_map(|f| f.test_path.as_ref().map(|p| (rel(p), f.tests)))
+        .collect();
 
-        let shown = files.iter().take(5);
-        let summary: String = shown
+    if !test_files.is_empty() {
+        test_files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut summary: String = test_files
+            .iter()
+            .take(TEST_FILES_LISTED)
             .map(|(f, c)| format!("{f} ({c})"))
             .collect::<Vec<_>>()
             .join(", ");
+        let unlisted = test_files.len().saturating_sub(TEST_FILES_LISTED);
+        if unlisted > 0 {
+            let _ = write!(
+                summary,
+                ", and {} more {}",
+                lower_bound(unlisted, partial),
+                noun(unlisted, "file", "files")
+            );
+        } else if partial {
+            summary.push_str(", and possibly more files");
+        }
 
         let _ = writeln!(out, "tests: {summary}");
     }
@@ -187,7 +277,7 @@ fn format_blast_radius(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::OutlineKind;
+    use tilth_core::types::OutlineKind;
 
     fn make_edit(start: usize, end: usize) -> Edit {
         Edit {
@@ -209,6 +299,7 @@ mod tests {
             signature_end: None,
             children: Vec::new(),
             doc: None,
+            local_name: None,
         }
     }
 
@@ -222,6 +313,7 @@ mod tests {
             signature_end: None,
             children: Vec::new(),
             doc: None,
+            local_name: None,
         }
     }
 
@@ -300,5 +392,221 @@ mod tests {
         let edits = vec![make_edit(10, 10)];
         let result = touched_symbols(&edits, &[]);
         assert!(result.is_empty());
+    }
+
+    /// A tree with `target` defined in `lib.rs`, `files` production files
+    /// that call it three times each, and one test file that calls it
+    /// three times. Returns the blast radius of an edit to `target`'s
+    /// signature.
+    fn blast_of_tree(files: usize) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib.rs");
+        std::fs::write(&lib, "pub fn target(x: u32) -> u32 {\n    x\n}\n").unwrap();
+        let calls = "fn caller() {\n    target(1);\n    target(2);\n    target(3);\n}\n";
+        for i in 0..files {
+            std::fs::write(dir.path().join(format!("c{i:02}.rs")), calls).unwrap();
+        }
+        std::fs::create_dir(dir.path().join("__tests__")).unwrap();
+        std::fs::write(dir.path().join("__tests__/t.rs"), calls).unwrap();
+
+        let bloom = tilth_core::index::bloom::BloomFilterCache::new();
+        let scope = dir.path().canonicalize().unwrap();
+        blast_radius(
+            &lib,
+            &[make_edit(1, 1)],
+            &scope,
+            &bloom,
+            WalkConfig::default(),
+        )
+        .expect("blast radius")
+    }
+
+    #[test]
+    fn a_blast_under_the_bound_gives_exact_counts() {
+        // 4 × 3 = 12 production calls and 3 test calls, under the bound.
+        let out = blast_of_tree(4);
+        assert!(out.contains("target: 12 callers\n"), "{out}");
+        assert!(out.contains("tests: __tests__/t.rs (3)\n"), "{out}");
+        assert!(!out.contains("at least"), "{out}");
+        assert!(!out.contains("possibly"), "{out}");
+    }
+
+    #[test]
+    fn a_blast_that_hits_the_bound_says_its_counts_are_lower_bounds() {
+        // 40 × 3 = 120 production calls, well past the bound. A write stops
+        // the walk there to stay fast, so the count must not read as exact.
+        let out = blast_of_tree(40);
+        let line = out
+            .lines()
+            .find(|l| l.starts_with("target: "))
+            .unwrap_or_else(|| panic!("no target line in {out}"));
+        let n: usize = line
+            .strip_prefix("target: at least ")
+            .and_then(|rest| rest.strip_suffix(" callers"))
+            .unwrap_or_else(|| panic!("count not labelled a lower bound: {line}"))
+            .parse()
+            .unwrap();
+        assert!((PROD_CALLERS_LISTED..=120).contains(&n), "{out}");
+        assert!(out.contains("  ... and at least "), "{out}");
+    }
+
+    /// A walk that stops at the bound may never reach a touched symbol's
+    /// callers. Leaving that symbol out reads as "no callers".
+    #[test]
+    fn a_symbol_the_stopped_walk_found_no_calls_for_is_not_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib.rs");
+        std::fs::write(
+            &lib,
+            "pub fn target(x: u32) -> u32 {\n    x\n}\n\npub fn quiet(x: u32) -> u32 {\n    x\n}\n",
+        )
+        .unwrap();
+        let calls = "fn caller() {\n    target(1);\n    target(2);\n    target(3);\n}\n";
+        for i in 0..40 {
+            std::fs::write(dir.path().join(format!("c{i:02}.rs")), calls).unwrap();
+        }
+        let bloom = tilth_core::index::bloom::BloomFilterCache::new();
+        let scope = dir.path().canonicalize().unwrap();
+        let out = blast_radius(
+            &lib,
+            &[make_edit(1, 5)],
+            &scope,
+            &bloom,
+            WalkConfig::default(),
+        )
+        .expect("blast radius");
+        assert!(out.contains("target: at least "), "{out}");
+        assert!(out.contains("quiet: callers not counted"), "{out}");
+    }
+
+    /// A file over the size cap is not searched. When it names the touched
+    /// symbol, the blast radius says so: its count may miss those calls.
+    #[test]
+    fn a_blast_names_a_big_file_it_did_not_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib.rs");
+        std::fs::write(&lib, "pub fn target(x: u32) -> u32 {\n    x\n}\n").unwrap();
+        std::fs::write(
+            dir.path().join("c.rs"),
+            "fn caller() {\n    target(1);\n}\n",
+        )
+        .unwrap();
+        let limit = usize::try_from(tilth_core::source::MAX_FILE_SIZE).unwrap();
+        let pad = "// padding line to push the file over the size limit\n".repeat(limit / 50 + 1);
+        std::fs::write(
+            dir.path().join("big.rs"),
+            format!("{pad}fn b() {{ target(2); }}\n"),
+        )
+        .unwrap();
+        let bloom = tilth_core::index::bloom::BloomFilterCache::new();
+        let scope = dir.path().canonicalize().unwrap();
+        let out = blast_radius(
+            &lib,
+            &[make_edit(1, 1)],
+            &scope,
+            &bloom,
+            WalkConfig::default(),
+        )
+        .expect("blast radius");
+        assert!(out.contains("target: 1 caller\n"), "{out}");
+        assert!(
+            out.contains("\n> 1 file over 1000 KB contains `target` and was not searched: big.rs"),
+            "{out}"
+        );
+    }
+
+    /// The walk's paths are compared with the edited file's canonical path.
+    /// Under a scope reached through a symlink (`/var` on macOS), a walked
+    /// path is not canonical, so the file's own recursive call could count
+    /// as an outside caller.
+    #[cfg(unix)]
+    #[test]
+    fn a_scope_through_a_symlink_keeps_own_calls_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = dir.path().join("link");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &scope).unwrap();
+        std::fs::write(
+            real.join("lib.rs"),
+            "pub fn target(n: u32) -> u32 {\n    if n == 0 { 0 } else { target(n - 1) }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(real.join("c.rs"), "fn caller() {\n    target(1);\n}\n").unwrap();
+        let bloom = tilth_core::index::bloom::BloomFilterCache::new();
+        let lib = scope.join("lib.rs");
+        let out = blast_radius(
+            &lib,
+            &[make_edit(1, 1)],
+            &scope,
+            &bloom,
+            WalkConfig::default(),
+        )
+        .expect("blast radius");
+        assert!(out.contains("target: 1 caller\n"), "{out}");
+        assert!(out.contains("  c.rs:2  caller"), "{out}");
+    }
+
+    /// The edited file's own calls are no part of its blast radius, so a
+    /// big edited file is not one the walk left out: naming it said its
+    /// own calls might be missing.
+    #[test]
+    fn a_big_edited_file_is_not_named_as_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let limit = usize::try_from(tilth_core::source::MAX_FILE_SIZE).unwrap();
+        let pad = "// padding line to push the file over the size limit\n".repeat(limit / 50 + 1);
+        let lib = dir.path().join("lib.rs");
+        std::fs::write(
+            &lib,
+            format!("pub fn target(x: u32) -> u32 {{\n    x\n}}\n{pad}"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("c.rs"),
+            "fn caller() {\n    target(1);\n}\n",
+        )
+        .unwrap();
+        let bloom = tilth_core::index::bloom::BloomFilterCache::new();
+        let scope = dir.path().canonicalize().unwrap();
+        let out = blast_radius(
+            &lib,
+            &[make_edit(1, 1)],
+            &scope,
+            &bloom,
+            WalkConfig::default(),
+        )
+        .expect("blast radius");
+        assert!(out.contains("target: 1 caller\n"), "{out}");
+        assert!(!out.contains("not searched"), "{out}");
+    }
+
+    /// Calls inside the edited file are no part of its blast radius, so
+    /// they must not use up the bound before the walk reaches other files.
+    #[test]
+    fn calls_in_the_edited_file_do_not_count_toward_the_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib.rs");
+        let mut body = String::from("pub fn target(x: u32) -> u32 {\n    x\n}\n\nfn local() {\n");
+        for i in 0..60 {
+            let _ = writeln!(body, "    target({i});");
+        }
+        body.push_str("}\n");
+        std::fs::write(&lib, body).unwrap();
+        std::fs::write(
+            dir.path().join("other.rs"),
+            "fn caller() {\n    target(1);\n}\n",
+        )
+        .unwrap();
+        let bloom = tilth_core::index::bloom::BloomFilterCache::new();
+        let scope = dir.path().canonicalize().unwrap();
+        let out = blast_radius(
+            &lib,
+            &[make_edit(1, 1)],
+            &scope,
+            &bloom,
+            WalkConfig::default(),
+        )
+        .expect("blast radius");
+        assert!(out.contains("target: 1 caller\n"), "{out}");
     }
 }

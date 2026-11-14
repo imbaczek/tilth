@@ -6,9 +6,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cache::OutlineCache;
+use crate::config::Config;
+use crate::diag;
 use crate::index::bloom::BloomFilterCache;
 use crate::session::Session;
-use crate::timeout::{self, spawn_with_timeout, SpawnFailure, ThreadTracker};
+use crate::timeout::{spawn_with_timeout, SpawnFailure, ThreadTracker};
 
 mod tools;
 pub(crate) mod tree;
@@ -63,17 +65,28 @@ struct Services {
     session: Arc<Session>,
     bloom: Arc<BloomFilterCache>,
     tracker: Arc<ThreadTracker>,
+    config: Config,
     edit_mode: bool,
+    /// The project root: what a call without `root` resolves against, and
+    /// what it searches when it names no scope. `None` when the launch
+    /// directory could not be read and no other root has arrived.
+    root: Option<PathBuf>,
+    /// Something the next tool result must say first, because it changed
+    /// what the call answers for: a client root the server could not use.
+    notice: Option<Arc<str>>,
 }
 
 impl Services {
-    fn new(edit_mode: bool) -> Self {
+    fn configured(config: Config, edit_mode: bool, root: Option<PathBuf>) -> Self {
         Self {
             cache: Arc::new(OutlineCache::new()),
             session: Arc::new(Session::new()),
             bloom: Arc::new(BloomFilterCache::new()),
             tracker: Arc::new(ThreadTracker::new()),
+            config,
             edit_mode,
+            root,
+            notice: None,
         }
     }
 
@@ -93,8 +106,46 @@ impl Services {
         &self.tracker
     }
 
+    fn config(&self) -> &Config {
+        &self.config
+    }
+
     fn edit_mode(&self) -> bool {
         self.edit_mode
+    }
+
+    fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
+    /// Make the client's `root` the server's root. A root the server cannot
+    /// read leaves the old one, and both stderr and the next tool result say
+    /// so: stderr often goes unread.
+    fn take_client_root(&mut self, root: &Path) {
+        match readable_dir(root) {
+            Ok(dir) => self.root = Some(dir),
+            Err(e) => {
+                let kept = self.root().map_or_else(
+                    || "the server has no project root".to_string(),
+                    |r| format!("searches keep resolving against {}", r.display()),
+                );
+                let notice = format!(
+                    "cannot enter the client's root {}: {e}; {kept}.",
+                    root.display()
+                );
+                diag::emit(format_args!("tilth: warning: {notice}"));
+                self.notice = Some(notice.into());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn new(edit_mode: bool) -> Self {
+        Self::configured(
+            Config::default(),
+            edit_mode,
+            crate::config::launch_dir().ok(),
+        )
     }
 }
 
@@ -114,29 +165,50 @@ const EDIT_MODE_EXTRA: &str = include_str!("../../prompts/mcp-edit.md");
 /// `scope` overrides the default search root. When provided, tilth chdir's to it
 /// at startup so all tools, git commands, and searches use the correct project root.
 /// This fixes MCP hosts that launch tilth with cwd=/ (e.g., Codex).
-pub fn run(edit_mode: bool, scope: Option<&Path>) -> io::Result<()> {
+pub fn run_configured(
+    config: Config,
+    edit_mode: bool,
+    scope: Option<PathBuf>,
+    launch_dir: io::Result<PathBuf>,
+) -> io::Result<()> {
     let scope_is_explicit = scope.is_some();
-
-    // Resolve the project root and chdir to it.
-    // Priority: explicit --scope > MCP roots (handled later) > package_root(cwd) > cwd
-    if let Some(s) = scope {
-        std::env::set_current_dir(s)?;
-    } else {
-        let cwd = std::env::current_dir().unwrap_or_default();
-        if let Some(root) = crate::lang::package_root(&cwd) {
-            let _ = std::env::set_current_dir(root);
+    // The root, or why there is none. A scope the server cannot read stops
+    // the launch instead.
+    let start = match scope {
+        Some(scope) => Ok(readable_dir(&scope).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("cannot enter scope {}: {e}", scope.display()),
+            )
+        })?),
+        None => launch_dir.map(project_root),
+    };
+    let (root, no_root) = match start {
+        Ok(root) => (Some(root), None),
+        Err(e) => (None, Some(e)),
+    };
+    // Only a client that will not send roots leaves the server without one,
+    // so the warning waits until that is known.
+    let warn_no_root = |services: &Services| {
+        if let (None, Some(e)) = (services.root(), &no_root) {
+            diag::emit(format_args!(
+                "tilth: warning: {e}; relative paths will not resolve. \
+                 Pass --scope or use absolute paths."
+            ));
         }
-    }
+    };
 
-    let services = Services::new(edit_mode);
+    let mut services = Services::configured(config, edit_mode, root);
     let stdin = io::stdin();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "by design: the MCP transport's one stdout writer, for JSON-RPC only"
+    )]
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
 
     // Track pending roots/list request (for MCP roots protocol)
     let mut pending_roots_id: Option<Value> = None;
-    // Set once any tool has been dispatched — see `roots_handoff_allowed`.
-    let mut tool_dispatched = false;
 
     for line in stdin.lock().lines() {
         let line = line?;
@@ -157,17 +229,10 @@ pub fn run(edit_mode: bool, scope: Option<&Path>) -> io::Result<()> {
         if let Some(ref roots_id) = pending_roots_id {
             if msg.get("id") == Some(roots_id) {
                 pending_roots_id = None;
-                // Only apply roots on success and if --scope was NOT explicitly provided
-                if let Some(root_path) = extract_root_from_response(&msg) {
-                    if roots_handoff_allowed(scope_is_explicit, tool_dispatched) {
-                        let _ = std::env::set_current_dir(&root_path);
-                    } else if !scope_is_explicit {
-                        crate::diagnostic!(
-                            "tilth: warning: ignoring roots/list response that arrived after \
-                             tools started; searches keep resolving against the launch directory."
-                        );
-                    }
+                if let Some(root) = extract_root_from_response(&msg) {
+                    services.take_client_root(&root);
                 }
+                warn_no_root(&services);
                 continue;
             }
         }
@@ -194,17 +259,19 @@ pub fn run(edit_mode: bool, scope: Option<&Path>) -> io::Result<()> {
             params,
         };
 
-        tool_dispatched |= method == "tools/call";
         let response = handle_request(&req, &services);
+        if method == "tools/call" {
+            services.notice = None;
+        }
         serde_json::to_writer(&mut stdout, &response)?;
         stdout.write_all(b"\n")?;
         stdout.flush()?;
 
         // After initialize response: send roots/list if client supports it
         // and we don't already have an explicit --scope
-        if method == "initialize" && !scope_is_explicit && pending_roots_id.is_none() {
+        if method == "initialize" && pending_roots_id.is_none() {
             let client_caps = req.params.get("capabilities").unwrap_or(&Value::Null);
-            if client_caps.get("roots").is_some() {
+            if !scope_is_explicit && client_caps.get("roots").is_some() {
                 let roots_id = Value::String("tilth_roots_1".to_string());
                 let roots_req = serde_json::json!({
                     "jsonrpc": "2.0",
@@ -215,6 +282,8 @@ pub fn run(edit_mode: bool, scope: Option<&Path>) -> io::Result<()> {
                 stdout.write_all(b"\n")?;
                 stdout.flush()?;
                 pending_roots_id = Some(roots_id);
+            } else {
+                warn_no_root(&services);
             }
         }
     }
@@ -231,6 +300,7 @@ pub fn run(edit_mode: bool, scope: Option<&Path>) -> io::Result<()> {
 /// changed underneath it. Honoring the handoff only before the first tool call
 /// keeps the mutation inside initialization, where nothing else is running.
 /// An explicit `--scope` outranks roots entirely.
+#[cfg(test)]
 fn roots_handoff_allowed(scope_is_explicit: bool, tool_dispatched: bool) -> bool {
     !scope_is_explicit && !tool_dispatched
 }
@@ -283,25 +353,24 @@ struct JsonRpcError {
 
 fn handle_request(req: &JsonRpcRequest, services: &Services) -> JsonRpcResponse {
     let edit_mode = services.edit_mode();
-    let server_instructions = SERVER_INSTRUCTIONS.trim_end();
     match req.method.as_str() {
         "initialize" => {
-            let overview = if std::env::var("TILTH_NO_OVERVIEW").is_ok() {
-                String::new()
-            } else {
-                let cwd = std::env::current_dir().unwrap_or_default();
-                crate::overview::fingerprint(&cwd)
+            // Without a root there is nothing to describe; `run` says why
+            // once it knows no root is coming.
+            let overview = match services.root() {
+                Some(root) if services.config().overview => crate::overview::fingerprint(root),
+                _ => String::new(),
             };
             let instructions = if edit_mode {
                 if overview.is_empty() {
-                    format!("{server_instructions}{EDIT_MODE_EXTRA}")
+                    format!("{SERVER_INSTRUCTIONS}{EDIT_MODE_EXTRA}")
                 } else {
-                    format!("{overview}\n\n{server_instructions}{EDIT_MODE_EXTRA}")
+                    format!("{overview}\n\n{SERVER_INSTRUCTIONS}{EDIT_MODE_EXTRA}")
                 }
             } else if overview.is_empty() {
-                server_instructions.to_string()
+                SERVER_INSTRUCTIONS.to_string()
             } else {
-                format!("{overview}\n\n{server_instructions}")
+                format!("{overview}\n\n{SERVER_INSTRUCTIONS}")
             };
             JsonRpcResponse {
                 jsonrpc: "2.0",
@@ -354,8 +423,26 @@ fn handle_request(req: &JsonRpcRequest, services: &Services) -> JsonRpcResponse 
 /// Execute a tool by name with the given arguments. Returns formatted output or error string.
 /// No classifier involved — the caller specifies the tool explicitly.
 fn dispatch_tool(tool: &str, args: &Value, services: &Services) -> Result<String, String> {
+    let mut supplied = args.clone();
+    if args.get("root").is_none()
+        && args.get("scope").is_none()
+        && args.get("scopes").is_none()
+        && matches!(
+            tool,
+            "tilth_search"
+                | "tilth_list"
+                | "tilth_deps"
+                | "tilth_grok"
+                | "tilth_trace"
+                | "tilth_diff"
+        )
+    {
+        let root = tools::require_root(services.root())?;
+        supplied["scope"] = serde_json::json!(root);
+    }
+    let args = &supplied;
     let gitignore = match args.get("gitignore") {
-        None => None,
+        None => Some(services.config().walk.respect_gitignore),
         Some(value) => Some(value.as_bool().ok_or("gitignore must be a boolean")?),
     };
     crate::search::with_gitignore_override(gitignore, || {
@@ -366,22 +453,18 @@ fn dispatch_tool(tool: &str, args: &Value, services: &Services) -> Result<String
                 tool_search(args, services.cache(), services.session(), services.bloom())
             }
             "tilth_list" => tool_list(args),
-            // Dispatch-only alias for one release: mid-session agents hold a
-            // pre-upgrade tool list that still names tilth_files. Never advertised
-            // (tools/list absence is pinned by `tilth_files_folded_into_tilth_list`);
-            // remove in the next minor.
-            "tilth_files" => tool_list(args).map(|out| {
-                format!(
-                    "{}\nnote: tilth_files is now tilth_list — update your call",
-                    out.trim_end_matches('\n')
-                )
-            }),
             "tilth_deps" => tool_deps(args, services.bloom()),
             "tilth_grok" => tool_grok(args, services.bloom(), services.session()),
             "tilth_trace" => tools::tool_trace(args, services.cache()),
             "tilth_diff" => tool_diff(args),
             "tilth_session" => tool_session(args, services.session()),
-            "tilth_write" if edit_mode => tool_write(args, services.session(), services.bloom()),
+            "tilth_write" if edit_mode => tool_write(
+                args,
+                services.session(),
+                services.bloom(),
+                services.config().walk,
+                services.root(),
+            ),
             _ => Err(format!("unknown tool: {tool}")),
         }
     })
@@ -403,7 +486,14 @@ fn handle_tool_call(req: &JsonRpcRequest, services: &Services) -> JsonRpcRespons
                 .into(),
         )
     } else {
-        run_tool_with_timeout(services, tool_name, args, timeout::request_timeout())
+        run_tool_with_timeout(services, tool_name, args, services.config().request_timeout)
+    };
+    // A notice changes what the call answered for, so it comes first.
+    let result = match services.notice.as_deref() {
+        Some(notice) => result
+            .map(|(text, metadata)| (format!("{notice}\n\n{text}"), metadata))
+            .map_err(|text| format!("{notice}\n\n{text}")),
+        None => result,
     };
 
     build_tool_response(req.id.clone(), result)
@@ -490,6 +580,28 @@ fn write_error(w: &mut impl Write, id: Option<Value>, code: i32, msg: &str) -> i
     serde_json::to_writer(&mut *w, &resp)?;
     w.write_all(b"\n")?;
     w.flush()
+}
+
+fn project_root(dir: PathBuf) -> PathBuf {
+    tilth_core::lang::package_root(&dir)
+        .map(Path::to_path_buf)
+        .unwrap_or(dir)
+}
+
+fn readable_dir(path: &Path) -> io::Result<PathBuf> {
+    let dir = path.canonicalize()?;
+    std::fs::read_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Start an MCP server using the environment configuration.
+pub fn run(edit_mode: bool, scope: Option<&Path>) -> io::Result<()> {
+    run_configured(
+        Config::from_env(crate::config::env_var),
+        edit_mode,
+        scope.map(Path::to_owned),
+        crate::config::launch_dir(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -694,31 +806,11 @@ mod tests {
     /// note. The old name stays out of tools/list (pinned by
     /// `tilth_files_folded_into_tilth_list`).
     #[test]
-    fn dispatch_accepts_tilth_files_as_list_alias() {
-        let project = tempfile::tempdir().unwrap();
-        let p = project.path();
-        std::fs::create_dir(p.join("src")).unwrap();
-        std::fs::write(p.join("src/main.rs"), "fn main() {}").unwrap();
-        let args = serde_json::json!({
-            "patterns": ["*.rs"],
-            "scope": p.to_str().unwrap(),
-        });
+    fn dispatch_rejects_removed_tilth_files_alias() {
         let services = Services::new(false);
-
-        let out = dispatch_tool("tilth_files", &args, &services)
-            .expect("tilth_files must dispatch to the list handler");
-        assert!(out.contains("main.rs"), "expected tree output: {out}");
-        assert!(out.contains("tokens"), "expected token rollups: {out}");
-        assert!(
-            out.ends_with("note: tilth_files is now tilth_list — update your call"),
-            "rename note must close the response: {out}"
-        );
-
-        let canonical =
-            dispatch_tool("tilth_list", &args, &services).expect("tilth_list must dispatch");
-        assert!(
-            !canonical.contains("note: tilth_files"),
-            "canonical tilth_list must not carry the rename note: {canonical}"
+        assert_eq!(
+            dispatch_tool("tilth_files", &serde_json::json!({}), &services).unwrap_err(),
+            "unknown tool: tilth_files"
         );
     }
 

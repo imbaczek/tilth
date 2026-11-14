@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -26,7 +26,7 @@ pub(crate) const BATCH_EARLY_QUIT: usize = 50;
 const FULL_MAX_MATCHES: usize = 100;
 
 /// A single caller match — a call site of a target symbol.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CallerMatch {
     pub path: PathBuf,
     pub line: u32,
@@ -62,7 +62,6 @@ fn target_seen_in_scope(target: &str, scope: &Path, glob: Option<&str>) -> bool 
     let Ok(walker) = super::walker(scope, glob) else {
         return false;
     };
-    let needle = target.as_bytes();
     let seen = AtomicBool::new(false);
 
     walker.run(|| {
@@ -78,13 +77,7 @@ fn target_seen_in_scope(target: &str, scope: &Path, glob: Option<&str>) -> bool 
                 return ignore::WalkState::Continue;
             }
             let path = entry.path();
-            let Ok(file) = std::fs::File::open(path) else {
-                return ignore::WalkState::Continue;
-            };
-            let Ok(mmap) = (unsafe { memmap2::Mmap::map(&file) }) else {
-                return ignore::WalkState::Continue;
-            };
-            if memchr::memmem::find(&mmap, needle).is_some() {
+            if tilth_core::source::file_mentions(path, &[called_name(target)]) {
                 seen.store(true, Ordering::Relaxed);
                 return ignore::WalkState::Quit;
             }
@@ -97,6 +90,7 @@ fn target_seen_in_scope(target: &str, scope: &Path, glob: Option<&str>) -> bool 
 
 /// Find all call sites of any symbol in `targets` across the codebase using a single walk.
 /// Returns tuples of (`target_name`, match) so callers know which symbol was matched.
+#[cfg(test)]
 pub(crate) fn find_callers_batch(
     targets: &HashSet<String>,
     scope: &Path,
@@ -122,9 +116,28 @@ fn find_all_callers_batch(
     scope: &Path,
     bloom: &crate::index::bloom::BloomFilterCache,
     glob: Option<&str>,
-) -> Result<Vec<(String, CallerMatch)>, TilthError> {
-    find_callers_batch_with_size_limit(targets, scope, bloom, glob, usize::MAX, u64::MAX)
-        .map(|(matches, _)| matches)
+) -> Result<(Vec<(String, CallerMatch)>, bool), TilthError> {
+    let bare: HashSet<_> = targets.iter().map(|t| called_name(t).to_owned()).collect();
+    let (found, complete) = find_callers_batch_with_size_limit(
+        &bare,
+        scope,
+        bloom,
+        glob,
+        usize::MAX,
+        super::bloom_walk::MAX_FILE_SIZE,
+    )?;
+    Ok((
+        found
+            .into_iter()
+            .flat_map(|(matched, site)| {
+                targets
+                    .iter()
+                    .filter(move |target| called_name(target) == matched)
+                    .map(move |target| (target.clone(), site.clone()))
+            })
+            .collect(),
+        complete,
+    ))
 }
 
 pub(crate) fn find_callers_batch_with_size_limit(
@@ -186,7 +199,7 @@ pub(crate) fn find_callers_batch_with_size_limit(
             }
 
             // Only process files with tree-sitter grammars
-            let file_type = detect_file_type(path);
+            let file_type = tilth_core::lang::detect_file_type_with_content(path, &content);
             let FileType::Code(lang) = file_type else {
                 return ignore::WalkState::Continue;
             };
@@ -222,6 +235,10 @@ pub(crate) fn find_callers_batch_with_size_limit(
 
 /// Tree-sitter call site detection for a set of target symbols.
 /// Returns tuples of (`matched_target_name`, `CallerMatch`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 pub(crate) fn find_callers_treesitter_batch(
     path: &Path,
     scope: &Path,
@@ -593,7 +610,7 @@ pub(crate) fn find_callers_in_files(
         let Some(ts_lang) = crate::lang::outline::outline_language(lang) else {
             continue;
         };
-        let Ok(content) = std::fs::read_to_string(path) else {
+        let Ok(content) = crate::read::source::text(path) else {
             continue;
         };
         if !targets.iter().any(|target| content.contains(target)) {
@@ -642,6 +659,10 @@ pub fn search_callers_expanded(
 }
 
 /// Render a zero-based page of ranked callers, with complete impact summaries.
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: public page limits are clamped positive before rendering"
+)]
 pub fn search_callers_page(
     target: &str,
     scope: &Path,
@@ -653,12 +674,17 @@ pub fn search_callers_page(
 ) -> Result<String, TilthError> {
     let (offset, limit) = (page.0, page.1.max(1));
     let single: HashSet<String> = std::iter::once(target.to_string()).collect();
-    let raw = find_all_callers_batch(&single, scope, bloom, glob)?;
+    let (raw, complete) = find_all_callers_batch(&single, scope, bloom, glob)?;
     let callers: Vec<CallerMatch> = raw.into_iter().map(|(_, m)| m).collect();
 
     if callers.is_empty() {
         let target_seen = target_seen_in_scope(target, scope, glob);
-        return Ok(no_callers_message(target, scope, target_seen, glob));
+        let mut output = no_callers_message(target, scope, target_seen, glob);
+        if !complete {
+            output
+                .push_str("\n\nResults may be incomplete: source files over 1000 KB were skipped.");
+        }
+        return Ok(output);
     }
 
     // Sort by relevance (context file first, then by proximity)
@@ -674,10 +700,6 @@ pub fn search_callers_page(
         .map(|c| c.calling_function.clone())
         .collect();
 
-    let all_direct_locations = sorted_callers
-        .iter()
-        .map(|c| (c.path.clone(), c.line))
-        .collect();
     let start = crate::listing::Page::new(offset, limit)
         .unwrap()
         .bounds(total)
@@ -698,12 +720,15 @@ pub fn search_callers_page(
     write_second_hop_impact(
         &mut output,
         &all_caller_names,
-        &all_direct_locations,
+        &sorted_callers,
         scope,
         bloom,
         glob,
     );
 
+    if !complete {
+        output.push_str("\n\nResults may be incomplete: source files over 1000 KB were skipped; counts are lower bounds.");
+    }
     let tokens = crate::types::estimate_tokens(output.len() as u64);
     let _ = write!(
         output,
@@ -720,6 +745,10 @@ pub fn search_callers_page(
 /// expanded source excerpt). Multi-target search calls this once per target
 /// so a bucket inside a comma query renders byte-identically to what a lone
 /// single-target search of the same symbol, scope, and hits would produce.
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: public page limits are clamped positive before rendering"
+)]
 fn write_caller_bucket(
     output: &mut String,
     target: &str,
@@ -738,6 +767,13 @@ fn write_caller_bucket(
         if total == 1 { "" } else { "s" }
     );
 
+    if target != called_name(target) {
+        let _ = writeln!(
+            output,
+            "> Calls matched by name `{}`; the receiver's type is not verified.",
+            called_name(target)
+        );
+    }
     let (offset, limit) = page;
     let start = crate::listing::Page::new(offset, limit)
         .unwrap()
@@ -802,69 +838,149 @@ fn write_caller_bucket(
 /// `all_caller_names` must be the target's unique direct-caller names
 /// collected BEFORE preview truncation, so the fan-out threshold
 /// check reflects the true hop-1 breadth rather than the display-capped one.
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn write_second_hop_impact(
     output: &mut String,
     all_caller_names: &HashSet<String>,
-    all_direct_locations: &HashSet<(PathBuf, u32)>,
+    sorted_callers: &[CallerMatch],
     scope: &Path,
     bloom: &crate::index::bloom::BloomFilterCache,
     glob: Option<&str>,
 ) {
+    let walk = tilth_core::Walk {
+        scope,
+        glob,
+        config: tilth_core::WalkConfig {
+            respect_gitignore: super::gitignore_config().0,
+            ..tilth_core::WalkConfig::default()
+        },
+    };
     if all_caller_names.is_empty() || all_caller_names.len() > IMPACT_FANOUT_THRESHOLD {
         return;
     }
-    let Ok(hop2) = find_all_callers_batch(all_caller_names, scope, bloom, glob) else {
+
+    // Filter out hop-1 matches (same file+line = same call site)
+    let hop1_locations: HashSet<(PathBuf, u32)> = sorted_callers
+        .iter()
+        .map(|c| (c.path.clone(), c.line))
+        .collect();
+
+    // A label names its owner (`Service.run`); a call site names the method
+    // alone (`s.run()`), so the second hop looks for the bare names. A site
+    // of a method name that several types define could reach any of them,
+    // so those sites are counted apart instead of listed as affected. The
+    // walk that finds the sites also finds the types that define each
+    // method name, from the same parse.
+    let mut hop2_targets: HashSet<String> = HashSet::new();
+    let mut method_names: HashSet<String> = HashSet::new();
+    for label in all_caller_names {
+        let (owner, name) = tilth_core::search::scope::split_qualified(label);
+        hop2_targets.insert(name.to_string());
+        if owner.is_some() {
+            method_names.insert(name.to_string());
+        }
+    }
+
+    let walked = tilth_core::search::callers::find_callers_and_owners(
+        &hop2_targets,
+        &method_names,
+        walk,
+        bloom,
+        |sites, owners| {
+            let mut file = Hop2File {
+                path: sites
+                    .first()
+                    .map(|(_, m)| m.path.clone())
+                    .unwrap_or_default(),
+                firsts: Vec::new(),
+                sites: HashMap::new(),
+                owners,
+            };
+            let mut seen: HashSet<(String, String)> = HashSet::new();
+            for (via, m) in sites {
+                if hop1_locations.contains(&(m.path.clone(), m.line)) {
+                    continue;
+                }
+                *file.sites.entry(via.clone()).or_default() += 1;
+                if seen.insert((via.clone(), m.calling_function.clone())) {
+                    file.firsts.push((via, m.calling_function, m.line));
+                }
+            }
+            file
+        },
+    );
+    let Ok(walked) = walked else {
         return;
     };
 
-    // Filter out hop-1 matches (same file+line = same call site)
-    let mut hop2_filtered: Vec<_> = hop2
+    let mut types: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for (name, owner) in walked.per_file.iter().flat_map(|f| &f.owners) {
+        types.entry(name).or_default().insert(owner);
+    }
+    let ambiguous: HashMap<&str, usize> = types
         .into_iter()
-        .filter(|(_, m)| !all_direct_locations.contains(&(m.path.clone(), m.line)))
+        .filter(|(_, types)| types.len() > 1)
+        .map(|(name, types)| (name, types.len()))
         .collect();
-    hop2_filtered.sort_by(|(a_via, a), (b_via, b)| {
-        let a_rel = a.path.strip_prefix(scope).unwrap_or(&a.path);
-        let b_rel = b.path.strip_prefix(scope).unwrap_or(&b.path);
-        a_rel
-            .components()
-            .count()
-            .cmp(&b_rel.components().count())
+
+    // Per file: each calling function once, at its first call by line of a
+    // name not ambiguous. The listing is the first `IMPACT_MAX_RESULTS` of
+    // those by depth, path and line; the count of distinct functions is kept
+    // in full for the "... and N more" line and the affected total.
+    let mut unique_total = 0;
+    let mut listed: Vec<Hop2Site> = Vec::new();
+    let mut unattributed: HashMap<&str, usize> = HashMap::new();
+    let mut by_method_name = false;
+    for file in &walked.per_file {
+        for (via, &n) in &file.sites {
+            if ambiguous.contains_key(via.as_str()) {
+                *unattributed.entry(via).or_default() += n;
+            } else {
+                by_method_name |= method_names.contains(via);
+            }
+        }
+        let mut functions: HashSet<&str> = HashSet::new();
+        for (via, function, line) in &file.firsts {
+            if !ambiguous.contains_key(via.as_str()) && functions.insert(function) {
+                listed.push(Hop2Site {
+                    via: via.clone(),
+                    function: function.clone(),
+                    path: file.path.clone(),
+                    line: *line,
+                });
+            }
+        }
+        unique_total += functions.len();
+    }
+    listed.sort_by(|a, b| {
+        path_depth(&a.path, walk.scope)
+            .cmp(&path_depth(&b.path, walk.scope))
             .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.line.cmp(&b.line))
-            .then_with(|| a_via.cmp(b_via))
     });
-
-    if hop2_filtered.is_empty() {
+    listed.truncate(IMPACT_MAX_RESULTS);
+    if unique_total == 0 && unattributed.is_empty() {
         return;
     }
 
     output.push_str("\n-- impact (2nd hop) --\n");
 
-    let mut seen: HashSet<(String, PathBuf)> = HashSet::new();
-    let mut count = 0;
-    for (via, m) in &hop2_filtered {
-        let key = (m.calling_function.clone(), m.path.clone());
-        if !seen.insert(key) {
-            continue;
-        }
-        if count >= IMPACT_MAX_RESULTS {
-            break;
-        }
-
-        let rel_path = crate::format::rel(&m.path, scope);
+    for site in &listed {
+        let rel_path = site
+            .path
+            .strip_prefix(walk.scope)
+            .unwrap_or(&site.path)
+            .display();
         let _ = writeln!(
             output,
             "  {:<20} {}:{}  -> {}",
-            m.calling_function, rel_path, m.line, via
+            site.function, rel_path, site.line, site.via
         );
-        count += 1;
     }
 
-    let unique_total = hop2_filtered
-        .iter()
-        .map(|(_, m)| (&m.calling_function, &m.path))
-        .collect::<HashSet<_>>()
-        .len();
     if unique_total > IMPACT_MAX_RESULTS {
         let _ = writeln!(
             output,
@@ -873,15 +989,34 @@ fn write_second_hop_impact(
         );
     }
 
+    let mut unattributed: Vec<(&str, usize, usize)> = unattributed
+        .into_iter()
+        .map(|(name, sites)| (name, sites, ambiguous[name]))
+        .collect();
+    unattributed.sort_unstable();
+    for (name, sites, types) in unattributed {
+        let _ = writeln!(
+            output,
+            "  {name}: {sites} {}, not attributed ({types} types define it)",
+            noun(sites, "call site", "call sites"),
+        );
+    }
+
     // Affected-count formula matches main's evolution: pre-truncation
     // hop-1 caller-name count + deduplicated hop-2 unique_total (NOT the
-    // post-truncation display `count`, which under-reports once the
-    // `IMPACT_MAX_RESULTS` cap above stops incrementing it while more
-    // unique callers still exist beyond the cap).
+    // post-truncation display count, which under-reports once the
+    // `IMPACT_MAX_RESULTS` cap stops the listing while more unique callers
+    // still exist beyond the cap).
+    let affected = all_caller_names.len() + unique_total;
     let _ = writeln!(
         output,
-        "\n{} functions affected across 2 hops.",
-        all_caller_names.len() + unique_total
+        "\n{affected} {} affected across 2 hops{}.",
+        noun(affected, "function", "functions"),
+        if by_method_name {
+            " (method calls matched by name)"
+        } else {
+            ""
+        }
     );
 }
 
@@ -918,6 +1053,10 @@ pub fn search_callers_multi_expanded(
 
 /// Render the same zero-based ranked page independently for each target.
 /// Collect once, and compute totals and impact from each complete target bucket.
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: public page limits are clamped positive before rendering"
+)]
 pub fn search_callers_multi_page(
     targets: &[&str],
     scope: &Path,
@@ -941,7 +1080,7 @@ pub fn search_callers_multi_page(
         .collect();
 
     let target_set: HashSet<String> = ordered.iter().map(ToString::to_string).collect();
-    let raw = find_all_callers_batch(&target_set, scope, bloom, glob)?;
+    let (raw, complete) = find_all_callers_batch(&target_set, scope, bloom, glob)?;
 
     // Bucket matches by which target they call. Preserve the caller-supplied
     // target order so output is deterministic.
@@ -974,7 +1113,6 @@ pub fn search_callers_multi_page(
             .map(|c| c.calling_function.clone())
             .collect();
 
-        let all_direct_locations = callers.iter().map(|c| (c.path.clone(), c.line)).collect();
         let start = crate::listing::Page::new(offset, limit)
             .unwrap()
             .bounds(total)
@@ -990,17 +1128,13 @@ pub fn search_callers_multi_page(
             expand,
             (offset, limit),
         );
-        write_second_hop_impact(
-            &mut output,
-            &all_caller_names,
-            &all_direct_locations,
-            scope,
-            bloom,
-            glob,
-        );
+        write_second_hop_impact(&mut output, &all_caller_names, &callers, scope, bloom, glob);
         output.push('\n');
     }
 
+    if !complete {
+        output.push_str("\n\nResults may be incomplete: source files over 1000 KB were skipped; counts are lower bounds.");
+    }
     let tokens = crate::types::estimate_tokens(output.len() as u64);
     // Single leading '\n' (not single-target's '\n\n'): the per-bucket loop
     // above already ends each target's section with its own `output.push('\n')`,
@@ -1074,6 +1208,37 @@ fn rank_callers(callers: &mut [CallerMatch], scope: &Path, context: Option<&Path
             .then_with(|| a.line.cmp(&b.line))
     });
 }
+
+fn called_name(target: &str) -> &str {
+    tilth_core::search::scope::split_qualified(target).1
+}
+
+struct Hop2File {
+    path: PathBuf,
+    /// (name called, calling function, line) for the first call of each
+    /// name by each function, in line order.
+    firsts: Vec<(String, String, u32)>,
+    /// Call sites of each name.
+    sites: HashMap<String, usize>,
+    /// (name, owner) for each owned definition of a method name.
+    owners: Vec<(String, String)>,
+}
+
+struct Hop2Site {
+    via: String,
+    function: String,
+    path: PathBuf,
+    line: u32,
+}
+
+fn path_depth(path: &Path, scope: &Path) -> usize {
+    path.strip_prefix(scope)
+        .unwrap_or(path)
+        .components()
+        .count()
+}
+
+use crate::format::noun;
 
 #[cfg(test)]
 mod tests {

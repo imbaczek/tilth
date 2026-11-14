@@ -2,6 +2,10 @@ use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn fixture() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir_all(root.path().join("quant/transformers")).unwrap();
@@ -15,6 +19,10 @@ fn fixture() -> tempfile::TempDir {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn cli_suggests_each_failed_scope_and_preserves_valid_results() {
     let root = fixture();
     for query in ["extrema", "extrema marker", "/extrema/", "*.rs", "hit.rs"] {
@@ -51,7 +59,11 @@ fn cli_suggests_each_failed_scope_and_preserves_valid_results() {
 }
 
 #[test]
-fn cli_all_failed_scopes_exit_two_with_separate_ranked_hints() {
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
+fn cli_all_failed_scopes_exit_three_with_separate_ranked_hints() {
     let root = fixture();
     for extra in [None, Some("--callers"), Some("--deps")] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tilth"));
@@ -66,7 +78,7 @@ fn cli_all_failed_scopes_exit_two_with_separate_ranked_hints() {
             command.arg(flag);
         }
         let output = command.output().unwrap();
-        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.status.code(), Some(3));
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert_eq!(
             stderr.matches("did you mean directories:").count(),
@@ -85,7 +97,11 @@ fn cli_all_failed_scopes_exit_two_with_separate_ranked_hints() {
 }
 
 #[test]
-fn cli_single_missing_scope_exits_two_and_intermediate_typo_is_repaired() {
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
+fn cli_single_missing_scope_exits_three_and_intermediate_typo_is_repaired() {
     let root = fixture();
     let output = Command::new(env!("CARGO_BIN_EXE_tilth"))
         .current_dir(root.path())
@@ -98,7 +114,7 @@ fn cli_single_missing_scope_exits_two_and_intermediate_typo_is_repaired() {
         ])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(3));
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
         stderr.contains("did you mean directories: \"quant/transformers\""),
@@ -107,6 +123,10 @@ fn cli_single_missing_scope_exits_two_and_intermediate_typo_is_repaired() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn mcp_missing_scope_errors_and_partial_results_include_hints() {
     let root = fixture();
     let requests = [
@@ -156,6 +176,10 @@ fn mcp_missing_scope_errors_and_partial_results_include_hints() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn map_reports_each_missing_scope_and_parent_relative_hints_are_usable() {
     let root = fixture();
     let output = Command::new(env!("CARGO_BIN_EXE_tilth"))
@@ -183,7 +207,7 @@ fn map_reports_each_missing_scope_and_parent_relative_hints_are_usable() {
         .args(["extrema", "--scope", "../qunat/transformers"])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(3));
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
         stderr.contains("did you mean directories: \"../quant/transformers\""),

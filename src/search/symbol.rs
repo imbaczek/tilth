@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -25,18 +24,10 @@ use grep_searcher::Searcher;
 type AliasPaths = HashMap<std::path::PathBuf, Vec<std::path::PathBuf>>;
 
 const MAX_MATCHES: usize = 10;
-/// Stop walking once we have this many raw definition matches.
-const EARLY_QUIT_THRESHOLD_DEFINITIONS: usize = 50;
-/// Stop walking once we have this many raw usage matches.
-const EARLY_QUIT_THRESHOLD_USAGES: usize = MAX_MATCHES * 3;
 
 /// Match-count cap when `--full` is set. Generous but bounded so a `tilth
 /// foo --full` on a huge repo can't blow up output.
 const FULL_MAX_MATCHES: usize = 100;
-/// Walker early-quit threshold when `--full` is set. Proportional to
-/// `FULL_MAX_MATCHES` the same way the default thresholds are.
-const FULL_EARLY_QUIT_USAGES: usize = FULL_MAX_MATCHES * 3;
-const FULL_EARLY_QUIT_DEFINITIONS: usize = FULL_MAX_MATCHES * 3;
 
 /// Called only after the walker has applied its eligibility filters.
 fn stop_for_eligible_remainder(
@@ -152,16 +143,8 @@ pub(super) fn search_collected(
     glob: Option<&str>,
     full: bool,
 ) -> Result<SearchResult, TilthError> {
-    let (def_threshold, usage_threshold) = if full {
-        (FULL_EARLY_QUIT_DEFINITIONS, FULL_EARLY_QUIT_USAGES)
-    } else {
-        (
-            EARLY_QUIT_THRESHOLD_DEFINITIONS,
-            EARLY_QUIT_THRESHOLD_USAGES,
-        )
-    };
-
-    search_with_thresholds(query, scope, context, glob, def_threshold, usage_threshold)
+    let _ = full;
+    search_with_thresholds(query, scope, context, glob, usize::MAX, usize::MAX)
 }
 
 /// Paging must inspect every eligible file so ranking stays stable across pages.
@@ -183,7 +166,18 @@ fn search_with_thresholds(
     usage_threshold: usize,
 ) -> Result<SearchResult, TilthError> {
     // Compile regex once, share across both arms
-    let word_pattern = format!(r"\b{}\b", regex_syntax::escape(query));
+    let is_word = |ch: Option<char>| ch.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let start = if is_word(query.chars().next()) {
+        r"\b"
+    } else {
+        ""
+    };
+    let end = if is_word(query.chars().last()) {
+        r"\b"
+    } else {
+        ""
+    };
+    let word_pattern = format!("{start}{}{end}", regex_syntax::escape(query));
     let matcher = RegexMatcher::new(&word_pattern).map_err(|e| TilthError::InvalidQuery {
         query: query.to_string(),
         reason: e.to_string(),
@@ -193,7 +187,7 @@ fn search_with_thresholds(
     let (defs, usages) = rayon::join(
         || {
             super::with_gitignore_override(gitignore, || {
-                find_definitions(query, scope, glob, def_threshold)
+                find_definitions_metadata(query, scope, glob, def_threshold)
             })
         },
         || {
@@ -203,7 +197,12 @@ fn search_with_thresholds(
         },
     );
 
-    let (defs, defs_skipped, definition_paths) = defs?;
+    let (defs, defs_skipped, definition_paths, mut other_owners, skipped_large) = defs?;
+    other_owners.sort();
+    other_owners.dedup();
+    if !defs.is_empty() {
+        other_owners.clear();
+    }
     let (usages, usages_skipped, usage_paths) = usages?;
     let mut alias_paths: HashMap<(std::path::PathBuf, bool), Vec<std::path::PathBuf>> =
         definition_paths
@@ -258,6 +257,14 @@ fn search_with_thresholds(
     };
 
     Ok(SearchResult {
+        code_definitions: merged
+            .iter()
+            .filter(|m| m.is_definition && m.def_weight > 30)
+            .count(),
+        skipped_large,
+        skipped_for: split_qualified(query).1.to_owned(),
+        other_owners,
+
         query: query.to_string(),
         scope: scope.to_path_buf(),
         matches: merged,
@@ -281,12 +288,29 @@ fn search_with_thresholds(
 /// Single-read design: reads each file once, checks for symbol via
 /// `memchr::memmem` (SIMD), then reuses the buffer for tree-sitter parsing.
 /// Early termination: quits the parallel walker once enough defs are found.
-pub(super) fn find_definitions(
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
+#[expect(
+    clippy::type_complexity,
+    reason = "by design: return matches and their independent completeness, alias and owner metadata together"
+)]
+pub(super) fn find_definitions_metadata(
     query: &str,
     scope: &Path,
     glob: Option<&str>,
     early_quit_threshold: usize,
-) -> Result<(Vec<Match>, bool, AliasPaths), TilthError> {
+) -> Result<
+    (
+        Vec<Match>,
+        bool,
+        AliasPaths,
+        Vec<OtherOwner>,
+        Vec<std::path::PathBuf>,
+    ),
+    TilthError,
+> {
     let matches: Mutex<Vec<Match>> = Mutex::new(Vec::new());
     // Relaxed is correct: walker.run() joins all threads before we read the final value.
     // Early-quit checks are approximate by design — one extra iteration is harmless.
@@ -294,9 +318,9 @@ pub(super) fn find_definitions(
     let skipped_eligible = AtomicBool::new(false);
     let seen = Mutex::new(HashSet::new());
     let observed_paths = Mutex::new(HashMap::new());
-    let needle = crate::lang::declarations::qualified_parts(query)
-        .map_or(query, |(_, name)| name)
-        .as_bytes();
+    let needle = split_qualified(query).1.as_bytes();
+    let skipped_large = Mutex::new(Vec::new());
+    let other_owners = Mutex::new(Vec::new());
 
     let walker = super::walker(scope, glob)?;
 
@@ -306,6 +330,8 @@ pub(super) fn find_definitions(
         let skipped_eligible = &skipped_eligible;
         let seen = &seen;
         let observed_paths = &observed_paths;
+        let skipped_large = &skipped_large;
+        let other_owners = &other_owners;
 
         Box::new(move |entry| {
             let Ok(entry) = entry else {
@@ -331,6 +357,13 @@ pub(super) fn find_definitions(
             let file_size = match std::fs::metadata(path) {
                 Ok(meta) => {
                     if meta.len() > crate::types::MAX_SOURCE_FILE_SIZE {
+                        if tilth_core::source::file_mentions(path, &[split_qualified(query).1]) {
+                            skipped_large
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(path.to_owned());
+                            skipped_eligible.store(true, Ordering::Relaxed);
+                        }
                         return ignore::WalkState::Continue;
                     }
                     meta.len()
@@ -339,11 +372,11 @@ pub(super) fn find_definitions(
             };
 
             // Single read: read file once, use buffer for both check and parse
-            let Ok(content) = fs::read_to_string(path) else {
+            let Ok(Some(content)) = tilth_core::source::read_source(path) else {
                 return ignore::WalkState::Continue;
             };
 
-            let file_type = detect_file_type(path);
+            let file_type = tilth_core::lang::detect_file_type_with_content(path, &content);
             // Lisp reader case folding and escapes make a byte-exact prefilter unsafe.
             if file_type != FileType::Code(crate::types::Lang::CommonLisp)
                 && memchr::memmem::find(content.as_bytes(), needle).is_none()
@@ -379,11 +412,16 @@ pub(super) fn find_definitions(
 
             let ts_language = lang.and_then(outline_language);
 
-            let mut file_defs = if let Some(ref ts_lang) = ts_language {
-                find_defs_treesitter(path, query, ts_lang, lang, &content, file_lines, mtime)
-            } else {
-                Vec::new()
-            };
+            let mut file_defs = ts_language.as_ref().map_or_else(Vec::new, |ts_lang| {
+                let found = find_defs_treesitter_meta(
+                    path, query, ts_lang, lang, &content, file_lines, mtime,
+                );
+                other_owners
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(found.others);
+                found.matches
+            });
 
             // Per-file-type fallback dispatch. The semantics of "definition"
             // differ by file kind, so handle them separately:
@@ -439,12 +477,18 @@ pub(super) fn find_definitions(
         matches,
         skipped_eligible.load(Ordering::Relaxed),
         observed_paths,
+        other_owners
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        skipped_large
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
     ))
 }
 
 /// Tree-sitter structural definition detection.
 /// Accepts pre-read content — no redundant file read.
-fn find_defs_treesitter(
+fn find_defs_treesitter_meta(
     path: &Path,
     query: &str,
     ts_lang: &tree_sitter::Language,
@@ -452,7 +496,7 @@ fn find_defs_treesitter(
     content: &str,
     file_lines: u32,
     mtime: SystemTime,
-) -> Vec<Match> {
+) -> FileDefs {
     let lines: Vec<&str> = content.lines().collect();
     if let Some(lang) = lang.filter(|lang| {
         matches!(
@@ -463,7 +507,7 @@ fn find_defs_treesitter(
         )
     }) {
         if let Some((owner, name)) = crate::lang::declarations::qualified_parts(query) {
-            return crate::lang::outline::qualified_declarations(
+            let matches: Vec<Match> = crate::lang::outline::qualified_declarations(
                 content,
                 lang,
                 owner,
@@ -490,21 +534,26 @@ fn find_defs_treesitter(
                 impl_target: None,
             })
             .collect();
+            if !matches.is_empty() {
+                return FileDefs {
+                    matches,
+                    others: Vec::new(),
+                };
+            }
         }
     }
     let mut parser = tree_sitter::Parser::new();
     if parser.set_language(ts_lang).is_err() {
-        return Vec::new();
+        return FileDefs::default();
     }
 
     let Some(tree) = parser.parse(content, None) else {
-        return Vec::new();
+        return FileDefs::default();
     };
 
     let root = tree.root_node();
-    let mut defs = Vec::new();
     if lang == Some(crate::types::Lang::CommonLisp) {
-        return crate::lang::commonlisp::outline(root, &lines)
+        let matches = crate::lang::commonlisp::outline(root, &lines)
             .into_iter()
             .filter(|entry| crate::lang::commonlisp::names_equal(&entry.name, query))
             .map(|entry| Match {
@@ -524,57 +573,191 @@ fn find_defs_treesitter(
                 impl_target: None,
             })
             .collect();
+        return FileDefs {
+            matches,
+            others: Vec::new(),
+        };
     }
 
+    let (owner, name) = split_qualified(query);
+    let wanted = Wanted { query, name, owner };
+    let mut found = FileDefs::default();
     walk_for_definitions(
-        root, query, path, &lines, file_lines, mtime, &mut defs, lang,
+        root, None, wanted, path, &lines, file_lines, mtime, &mut found, lang, 0, None,
     );
-
-    defs
+    found
 }
 
 /// Recursively walk AST nodes looking for definitions of the queried symbol.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn walk_for_definitions(
     node: tree_sitter::Node,
-    query: &str,
+    parent: Option<tree_sitter::Node>,
+    wanted: Wanted,
     path: &Path,
     lines: &[&str],
     file_lines: u32,
     mtime: SystemTime,
-    defs: &mut Vec<Match>,
-    lang: Option<crate::types::Lang>,
+    found: &mut FileDefs,
+    lang: Option<tilth_core::types::Lang>,
+    depth: usize,
+    wrapper_start: Option<usize>,
 ) {
-    // Walk every nesting level without growing the Rust call stack.
-    let mut cursor = node.walk();
-    loop {
-        let node = cursor.node();
+    if depth > 3 {
+        return;
+    }
 
-        let kind = node.kind();
+    let kind = node.kind();
 
-        // Definition kinds and name/weight ops come from the per-language spec. For
-        // a known language these are `spec(lang).definition_kinds` / `.definitions`
-        // (the shared defaults for every language except Elixir, which carries its
-        // own); when `lang` is unknown we fall back to the shared defaults.
-        let (def_kinds, def_ops): (&[&str], &DefinitionOps) = match lang {
-            Some(l) => {
-                let s = spec(l);
-                (s.definition_kinds, &s.definitions)
-            }
-            None => (DEFAULT_DEF_KINDS, &DEFAULT_DEFS),
+    // A wrapper is not a definition of its own: the declaration it wraps is,
+    // at the same depth. An `export` or `declare` keyword shares the
+    // declaration's line, and the range starts at it. A Python decorator is
+    // beside the `def` inside its wrapper, so the range takes it in below.
+    if WRAPPER_KINDS.contains(&kind) {
+        let start = if kind == "decorated_definition" {
+            wrapper_start
+        } else {
+            Some(wrapper_start.unwrap_or_else(|| node.start_position().row))
         };
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            walk_for_definitions(
+                child,
+                Some(node),
+                wanted,
+                path,
+                lines,
+                file_lines,
+                mtime,
+                found,
+                lang,
+                depth,
+                start,
+            );
+        }
+        return;
+    }
+    let end_row = node.end_position().row as u32 + 1;
+    // A definition's range starts at its wrapper or at the decorators beside
+    // it, whichever is first: an expanded result shows a route's decorator.
+    let start_row = || {
+        let own = wrapper_start.unwrap_or_else(|| node.start_position().row);
+        decorators_start(node).map_or(own, |d| d.min(own)) as u32 + 1
+    };
 
-        if def_kinds.contains(&kind) {
-            // Check if this node defines the queried symbol
-            // Export wrappers name the same declaration as their child. Only
-            // the declaration is a definition, even when decorators put the
-            // wrapper and child on different lines.
-            if kind != "export_statement" && defines_name(node, lines, query, def_ops) {
+    // Definition kinds and name/weight ops come from the per-language spec. For
+    // a known language these are `spec(lang).definition_kinds` / `.definitions`
+    // (the shared defaults, except where a language such as Elixir or Go
+    // carries its own); when `lang` is unknown we fall back to the shared
+    // defaults.
+    let (def_kinds, def_ops): (&[&str], &DefinitionOps) =
+        lang.map_or((DEFAULT_DEF_KINDS, &DEFAULT_DEFS), |l| {
+            let s = spec(l);
+            (s.definition_kinds, &s.definitions)
+        });
+
+    let query = wanted.name;
+    if def_kinds.contains(&kind) {
+        // Check if this node defines the queried symbol
+        if defines_name(node, lines, query, def_ops).is_some_and(|defined| {
+            !is_local_binding(node, lines)
+                && owned_as_wanted(node, &defined, lines, lang, wanted, path, found)
+        }) {
+            let row = name_row(node);
+            let line_num = row as u32 + 1;
+            let line_text = lines.get(row).unwrap_or(&"").trim_end();
+            found.matches.push(Match {
+                path: path.to_path_buf(),
+                line: line_num,
+                text: line_text.to_string(),
+                is_definition: true,
+                exact: true,
+                file_lines,
+                mtime,
+                def_range: Some((start_row(), end_row)),
+                def_name: Some(query.to_string()),
+                def_weight: (def_ops.weight)(node, lines),
+                impl_target: None,
+            });
+        }
+
+        // Impl/interface detection: surface `impl Trait for Type` and
+        // `class X implements Interface` blocks when searching for the
+        // trait/interface. A qualified query names a member, not a trait.
+        let bare = wanted.owner.is_none();
+        if bare && kind == "impl_item" {
+            if let Some(trait_name) = extract_impl_trait(node, lines) {
+                if trait_name == query {
+                    let impl_type =
+                        extract_impl_type(node, lines).unwrap_or_else(|| "<unknown>".to_string());
+                    let line_num = node.start_position().row as u32 + 1;
+                    let line_text = lines
+                        .get(node.start_position().row)
+                        .unwrap_or(&"")
+                        .trim_end();
+                    found.matches.push(Match {
+                        path: path.to_path_buf(),
+                        line: line_num,
+                        text: line_text.to_string(),
+                        is_definition: true,
+                        exact: true,
+                        file_lines,
+                        mtime,
+                        def_range: Some((start_row(), end_row)),
+                        def_name: Some(format!("impl {query} for {impl_type}")),
+                        def_weight: 80,
+                        impl_target: Some(query.to_string()),
+                    });
+                }
+            }
+        } else if bare
+            && matches!(
+                kind,
+                "class_declaration" | "class_definition" | "abstract_class_declaration"
+            )
+        {
+            let interfaces = extract_implemented_interfaces(node, lines);
+            if interfaces.iter().any(|i| i == query) {
+                let class_name = extract_definition_name(node, lines)
+                    .unwrap_or_else(|| "<anonymous>".to_string());
+                let row = name_row(node);
+                let line_num = row as u32 + 1;
+                let line_text = lines.get(row).unwrap_or(&"").trim_end();
+                found.matches.push(Match {
+                    path: path.to_path_buf(),
+                    line: line_num,
+                    text: line_text.to_string(),
+                    is_definition: true,
+                    exact: true,
+                    file_lines,
+                    mtime,
+                    def_range: Some((start_row(), end_row)),
+                    def_name: Some(format!("{class_name} implements {query}")),
+                    def_weight: 80,
+                    impl_target: Some(query.to_string()),
+                });
+            }
+        }
+    } else if lang == Some(tilth_core::types::Lang::Elixir) && is_elixir_definition(node, lines) {
+        // Elixir: definitions are `call` nodes — check separately. Name and
+        // weight come from `spec(Elixir).definitions` via `def_ops`.
+        if let Some(name) = (def_ops.extract_name)(node, lines) {
+            if last_segment(&name) == query
+                && owned_as_wanted(node, &name, lines, lang, wanted, path, found)
+            {
                 let line_num = node.start_position().row as u32 + 1;
                 let line_text = lines
                     .get(node.start_position().row)
                     .unwrap_or(&"")
                     .trim_end();
-                defs.push(Match {
+                found.matches.push(Match {
                     path: path.to_path_buf(),
                     line: line_num,
                     text: line_text.to_string(),
@@ -591,115 +774,31 @@ fn walk_for_definitions(
                     impl_target: None,
                 });
             }
+        }
+    }
 
-            // Impl/interface detection: surface `impl Trait for Type` and
-            // `class X implements Interface` blocks when searching for the trait/interface.
-            if kind == "impl_item" {
-                if let Some(trait_name) = extract_impl_trait(node, lines) {
-                    if trait_name == query {
-                        let impl_type = extract_impl_type(node, lines)
-                            .unwrap_or_else(|| "<unknown>".to_string());
-                        let line_num = node.start_position().row as u32 + 1;
-                        let line_text = lines
-                            .get(node.start_position().row)
-                            .unwrap_or(&"")
-                            .trim_end();
-                        defs.push(Match {
-                            path: path.to_path_buf(),
-                            line: line_num,
-                            text: line_text.to_string(),
-                            is_definition: true,
-                            exact: true,
-                            file_lines,
-                            mtime,
-                            def_range: Some((
-                                node.start_position().row as u32 + 1,
-                                node.end_position().row as u32 + 1,
-                            )),
-                            def_name: Some(format!("impl {query} for {impl_type}")),
-                            def_weight: 80,
-                            impl_target: Some(query.to_string()),
-                        });
-                    }
-                }
-            } else if matches!(
-                kind,
-                "class_declaration" | "abstract_class_declaration" | "class_definition"
-            ) {
-                let interfaces = extract_implemented_interfaces(node, lines);
-                if interfaces.iter().any(|i| i == query) {
-                    let class_name = extract_definition_name(node, lines)
-                        .unwrap_or_else(|| "<anonymous>".to_string());
-                    let line_num = node.start_position().row as u32 + 1;
-                    let line_text = lines
-                        .get(node.start_position().row)
-                        .unwrap_or(&"")
-                        .trim_end();
-                    defs.push(Match {
-                        path: path.to_path_buf(),
-                        line: line_num,
-                        text: line_text.to_string(),
-                        is_definition: true,
-                        exact: true,
-                        file_lines,
-                        mtime,
-                        def_range: Some((
-                            node.start_position().row as u32 + 1,
-                            node.end_position().row as u32 + 1,
-                        )),
-                        def_name: Some(format!("{class_name} implements {query}")),
-                        def_weight: 80,
-                        impl_target: Some(query.to_string()),
-                    });
-                }
-            }
-        } else if lang == Some(crate::types::Lang::Elixir) && is_elixir_definition(node, lines) {
-            // Elixir: definitions are `call` nodes — check separately. Name and
-            // weight come from `spec(Elixir).definitions` via `def_ops`.
-            if let Some(name) = (def_ops.extract_name)(node, lines) {
-                if name == query {
-                    let line_num = node.start_position().row as u32 + 1;
-                    let line_text = lines
-                        .get(node.start_position().row)
-                        .unwrap_or(&"")
-                        .trim_end();
-                    defs.push(Match {
-                        path: path.to_path_buf(),
-                        line: line_num,
-                        text: line_text.to_string(),
-                        is_definition: true,
-                        exact: true,
-                        file_lines,
-                        mtime,
-                        def_range: Some((
-                            node.start_position().row as u32 + 1,
-                            node.end_position().row as u32 + 1,
-                        )),
-                        def_name: Some(query.to_string()),
-                        def_weight: (def_ops.weight)(node, lines),
-                        impl_target: None,
-                    });
-                }
-            }
-        }
-
-        // Go declarations inside function bodies are local bindings.
-        let skip_body = lang == Some(crate::types::Lang::Go)
-            && matches!(
-                kind,
-                "function_declaration" | "method_declaration" | "func_literal"
-            );
-        if !skip_body && cursor.goto_first_child() {
-            continue;
-        }
-        loop {
-            if cursor.goto_next_sibling() {
-                break;
-            }
-            if !cursor.goto_parent() {
-                return;
-            }
-        }
+    // Recurse into children (for nested definitions, class bodies, impl blocks,
+    // etc.).
+    let child_depth = if adds_nesting(node, parent, def_kinds.contains(&kind), lang, lines) {
+        depth + 1
+    } else {
+        depth
+    };
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        walk_for_definitions(
+            child,
+            Some(node),
+            wanted,
+            path,
+            lines,
+            file_lines,
+            mtime,
+            found,
+            lang,
+            child_depth,
+            None,
+        );
     }
 }
 
@@ -707,15 +806,34 @@ fn walk_for_definitions(
 /// one name, which `extract_name` returns. A Go `const` or `var` spec can bind
 /// several (`var a, b int`), each a named child under the `name` field, so
 /// the later names are checked too.
-fn defines_name(node: tree_sitter::Node, lines: &[&str], query: &str, ops: &DefinitionOps) -> bool {
-    if (ops.extract_name)(node, lines).is_some_and(|name| name == query) {
-        return true;
+fn defines_name(
+    node: tree_sitter::Node,
+    lines: &[&str],
+    query: &str,
+    ops: &DefinitionOps,
+) -> Option<String> {
+    let first = (ops.extract_name)(node, lines)?;
+    if last_segment(&first) == query {
+        return Some(first);
     }
+    let text = |n: tree_sitter::Node| node_text_simple(n, lines, NodeTextMode::Full);
+    // Every name a declaration binds: each `name` of Go's `var x, y`, and
+    // each declarator of `const a = 1, b = 2` (JS, TS) or `const A = 1,
+    // B = 2;` (PHP).
     let mut cursor = node.walk();
-    let found = node
+    let named = node
         .children_by_field_name("name", &mut cursor)
-        .any(|n| n.is_named() && node_text_simple(n, lines, NodeTextMode::Full) == query);
-    found
+        .any(|n| n.is_named() && text(n) == query);
+    let mut cursor = node.walk();
+    let declared = node.named_children(&mut cursor).any(|n| {
+        let name = match n.kind() {
+            "variable_declarator" => n.child_by_field_name("name"),
+            "const_element" => n.named_child(0),
+            _ => None,
+        };
+        name.is_some_and(|n| text(n) == query)
+    });
+    (named || declared).then(|| query.to_string())
 }
 
 /// Keyword heuristic fallback for files without tree-sitter grammars.
@@ -753,6 +871,10 @@ fn find_defs_heuristic_buf(
 /// Find all usages via ripgrep (word-boundary matching).
 /// Collects per-file, locks once per file (not per line).
 /// Early termination once enough usages found.
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn find_usages(
     query: &str,
     matcher: &RegexMatcher,
@@ -809,7 +931,7 @@ fn find_usages(
 
             // Read once and dispatch via `search_slice` so the minified
             // heuristic and the search share a single kernel read.
-            let Ok(bytes) = std::fs::read(path) else {
+            let Ok(bytes) = tilth_core::source::read(path) else {
                 return ignore::WalkState::Continue;
             };
 
@@ -833,9 +955,14 @@ fn find_usages(
 
             let (file_lines, mtime) = file_metadata(path);
 
+            let Some(text) = tilth_core::source::into_text(bytes) else {
+                return ignore::WalkState::Continue;
+            };
+            let bytes = tilth_core::source::strip_bom(&text).as_bytes();
             let mut file_matches = Vec::new();
             if detect_file_type(path) == FileType::Code(crate::types::Lang::CommonLisp) {
-                if let Ok(source) = std::str::from_utf8(&bytes) {
+                {
+                    let source = tilth_core::source::strip_bom(&text);
                     let lines: Vec<_> = source.lines().collect();
                     file_matches.extend(
                         crate::lang::commonlisp::usage_lines(source, query)
@@ -860,7 +987,7 @@ fn find_usages(
 
                 let _ = searcher.search_slice(
                     matcher,
-                    &bytes,
+                    bytes,
                     UTF8(|line_num, line| {
                         file_matches.push(Match {
                             path: path.to_path_buf(),
@@ -945,7 +1072,6 @@ fn find_defs_markdown_buf(
     defs
 }
 
-#[allow(clippy::too_many_arguments)]
 fn walk_md_sections(
     node: tree_sitter::Node,
     lines: &[&str],
@@ -969,7 +1095,6 @@ fn walk_md_sections(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_md_section_match(
     section: tree_sitter::Node,
     lines: &[&str],
@@ -1833,4 +1958,129 @@ func run() {
         }
         assert_eq!(go_find(code, "run").len(), 1, "run is a definition");
     }
+}
+
+#[derive(Clone, Copy)]
+struct Wanted<'a> {
+    query: &'a str,
+    name: &'a str,
+    owner: Option<&'a str>,
+}
+#[derive(Default)]
+struct FileDefs {
+    matches: Vec<Match>,
+    others: Vec<OtherOwner>,
+}
+
+fn adds_nesting(
+    node: tree_sitter::Node,
+    parent: Option<tree_sitter::Node>,
+    defines: bool,
+    lang: Option<tilth_core::types::Lang>,
+    lines: &[&str],
+) -> bool {
+    let Some(parent) = parent else {
+        return true;
+    };
+    let at_top = parent.parent().is_none();
+    let free = (at_top && !defines)
+        || is_or_body_of(node, Some(parent), NAMESPACE_KINDS)
+        || is_or_body_of(node, Some(parent), PASS_THROUGH_KINDS)
+        // Python's file root is a `module`, a type kind, but a root is no type.
+        || (TYPE_KINDS.contains(&parent.kind()) && !at_top)
+        || (lang == Some(tilth_core::types::Lang::Elixir)
+            && is_elixir_container(node, Some(parent), lines));
+    !free
+}
+
+fn owned_as_wanted(
+    node: tree_sitter::Node,
+    defined: &str,
+    lines: &[&str],
+    lang: Option<tilth_core::types::Lang>,
+    wanted: Wanted,
+    path: &Path,
+    found: &mut FileDefs,
+) -> bool {
+    let Some(want) = wanted.owner else {
+        return true;
+    };
+    let owner = lang.and_then(|l| definition_owner(node, lines, l));
+    let js_path_matches = !matches!(
+        lang,
+        Some(
+            crate::types::Lang::JavaScript
+                | crate::types::Lang::TypeScript
+                | crate::types::Lang::Tsx
+        )
+    ) || owner.is_none()
+        || crate::lang::outline::declaration_owner_path_matches(
+            node,
+            lines,
+            lang.unwrap_or(crate::types::Lang::JavaScript),
+            crate::lang::declarations::qualified_parts(wanted.query)
+                .map_or(want, |(owner, _)| owner),
+        );
+    if js_path_matches && names_definition(wanted.query, defined, owner.as_deref()) {
+        return true;
+    }
+    if owner.is_none() && !defined.contains(['.', ':']) {
+        let mut root = node;
+        while let Some(parent) = root.parent() {
+            root = parent;
+        }
+        if names_module(want, path, root, lines) {
+            return true;
+        }
+    }
+    found.others.push(OtherOwner {
+        path: path.to_path_buf(),
+        line: name_row(node) as u32 + 1,
+        owner,
+    });
+    false
+}
+
+fn name_row(node: tree_sitter::Node) -> usize {
+    ["name", "identifier", "declarator"]
+        .iter()
+        .find_map(|field| node.child_by_field_name(field))
+        .map_or_else(|| node.start_position().row, |n| n.start_position().row)
+}
+
+fn last_segment(name: &str) -> &str {
+    split_qualified(name).1
+}
+
+use crate::types::OtherOwner;
+use tilth_core::lang::elixir::is_elixir_container;
+use tilth_core::lang::treesitter::{
+    decorators_start, is_local_binding, is_or_body_of, NAMESPACE_KINDS, PASS_THROUGH_KINDS,
+    TYPE_KINDS, WRAPPER_KINDS,
+};
+use tilth_core::search::scope::{
+    definition_owner, names_definition, names_module, split_qualified,
+};
+
+pub(super) fn find_definitions(
+    query: &str,
+    scope: &Path,
+    glob: Option<&str>,
+    early_quit_threshold: usize,
+) -> Result<(Vec<Match>, bool, AliasPaths), TilthError> {
+    find_definitions_metadata(query, scope, glob, early_quit_threshold)
+        .map(|(found, partial, paths, _, _)| (found, partial, paths))
+}
+
+#[cfg(test)]
+fn find_defs_treesitter(
+    path: &Path,
+    query: &str,
+    ts_lang: &tree_sitter::Language,
+    lang: Option<crate::types::Lang>,
+    content: &str,
+    file_lines: u32,
+    mtime: SystemTime,
+) -> Vec<Match> {
+    find_defs_treesitter_meta(path, query, ts_lang, lang, content, file_lines, mtime).matches
 }

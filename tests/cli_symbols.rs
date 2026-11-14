@@ -1,4 +1,8 @@
 use std::process::Command;
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn run(root: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_tilth"))
         .current_dir(root)
@@ -7,6 +11,14 @@ fn run(root: &std::path::Path, args: &[&str]) -> std::process::Output {
         .output()
         .unwrap()
 }
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn text(out: std::process::Output) -> String {
     assert!(
         out.status.success(),

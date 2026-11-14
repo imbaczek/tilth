@@ -3,6 +3,10 @@ use std::fs;
 use std::process::Command;
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn caller_search_counts_all_files_before_default_and_full_previews() {
     let root = tempfile::tempdir().unwrap();
     for file in 0..25 {
@@ -62,6 +66,10 @@ fn caller_search_counts_all_files_before_default_and_full_previews() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn multiline_docs_are_readable_in_outline_and_grok() {
     let root = tempfile::tempdir().unwrap();
     for (filename, declaration_line, source) in [
@@ -119,6 +127,10 @@ fn multiline_docs_are_readable_in_outline_and_grok() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn joined_file_outline_budget_compacts_before_dropping_symbols() {
     let roots = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     let fields = (0..30)
@@ -155,6 +167,10 @@ fn joined_file_outline_budget_compacts_before_dropping_symbols() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn file_outline_budget_preserves_navigation_and_method_docs() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("service.ts");
@@ -208,6 +224,10 @@ fn file_outline_budget_preserves_navigation_and_method_docs() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn spec_maps_show_test_titles_and_keep_real_code_symbols() {
     let root = tempfile::tempdir().unwrap();
     for filename in ["service.spec.ts", "service.test.tsx", "service.test.js"] {
@@ -252,6 +272,10 @@ fn spec_maps_show_test_titles_and_keep_real_code_symbols() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn decorator_grok_and_symbol_search_keep_one_correct_definition() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("service.ts");
@@ -279,11 +303,15 @@ fn decorator_grok_and_symbol_search_keep_one_correct_definition() {
         .unwrap();
     assert!(output.status.success());
     let search = String::from_utf8(output.stdout).unwrap();
-    assert!(search.contains("1 definitions"), "{search}");
+    assert!(search.contains("1 definition"), "{search}");
     assert_eq!(search.matches("[definition]").count(), 1, "{search}");
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn grok_non_ts_caller_totals_survive_default_and_full_display_caps() {
     let root = tempfile::tempdir().unwrap();
     let target = root.path().join("target.rs");
@@ -335,6 +363,10 @@ fn grok_non_ts_caller_totals_survive_default_and_full_display_caps() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn deps_full_expands_preview_and_obeys_budget() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("target.ts");
@@ -374,6 +406,10 @@ fn deps_full_expands_preview_and_obeys_budget() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn repeated_scopes_full_expand_zero_still_obey_final_budget() {
     let tmp = tempfile::tempdir().unwrap();
     let first = tmp.path().join("first");
@@ -435,10 +471,14 @@ fn repeated_scopes_full_expand_zero_still_obey_final_budget() {
     );
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn large_cli_source(dir: &std::path::Path) -> std::path::PathBuf {
     let mut source = String::new();
     for i in 0..60 {
-        source.push_str(&format!("pub fn operation_{i}() {{\n"));
+        let _ = writeln!(source, "pub fn operation_{i}() {{");
         source.push_str(&"    let body_only_marker = 123456789;\n".repeat(20));
         source.push_str("}\n\n");
     }
@@ -448,6 +488,10 @@ fn large_cli_source(dir: &std::path::Path) -> std::path::PathBuf {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn captured_file_read_keeps_automatic_outline() {
     let tmp = tempfile::tempdir().unwrap();
     let path = large_cli_source(tmp.path());
@@ -473,6 +517,10 @@ fn captured_file_read_keeps_automatic_outline() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn captured_file_read_honors_explicit_full() {
     let tmp = tempfile::tempdir().unwrap();
     let path = large_cli_source(tmp.path());
@@ -489,6 +537,10 @@ fn captured_file_read_honors_explicit_full() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn captured_file_read_honors_explicit_section() {
     let tmp = tempfile::tempdir().unwrap();
     let path = large_cli_source(tmp.path());
@@ -506,11 +558,15 @@ fn captured_file_read_honors_explicit_section() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn caller_initializers_use_enclosing_functions_and_preserve_callbacks() {
     let root = tempfile::tempdir().unwrap();
     fs::write(
         root.path().join("calls.ts"),
-        r#"function target() {}
+        r"function target() {}
 const globalResult = target();
 function outer() {
   const result = target();
@@ -522,7 +578,7 @@ function outer() {
 class Service {
   run() { const result = target(); }
 }
-"#,
+",
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_tilth"))
@@ -557,6 +613,10 @@ class Service {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn grok_root_relative_path_with_nested_scope_keeps_caller_scope() {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir_all(root.path().join("src/nested")).unwrap();
@@ -591,6 +651,10 @@ fn grok_root_relative_path_with_nested_scope_keeps_caller_scope() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn caller_local_constants_and_generators_keep_callable_identity() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("calls.rs"), "fn rust_target() {}\nfn rust_outer() { const LOCAL: () = rust_target(); static OTHER: () = rust_target(); }\n").unwrap();
@@ -624,6 +688,10 @@ fn caller_local_constants_and_generators_keep_callable_identity() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn caller_shell_command_substitutions_use_the_enclosing_function() {
     let root = tempfile::tempdir().unwrap();
     fs::write(
@@ -646,6 +714,10 @@ fn caller_shell_command_substitutions_use_the_enclosing_function() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn caller_go_local_constant_uses_the_enclosing_function() {
     let root = tempfile::tempdir().unwrap();
     fs::write(
@@ -668,6 +740,10 @@ fn caller_go_local_constant_uses_the_enclosing_function() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn grok_budget_works_before_and_after_subcommand() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("target.rs");
@@ -716,6 +792,14 @@ fn grok_budget_works_before_and_after_subcommand() {
     assert_eq!(before, String::from_utf8(both.stdout).unwrap());
 }
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
+#[expect(
+    clippy::format_collect,
+    reason = "by design: the fixture generator favors a readable source template over allocation tuning"
+)]
 fn caller_pages_cover_ranked_results_without_overlap() {
     let root = tempfile::tempdir().unwrap();
     let source = (0..125)
@@ -774,6 +858,14 @@ fn caller_pages_cover_ranked_results_without_overlap() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
+#[expect(
+    clippy::format_collect,
+    reason = "by design: the fixture generator favors a readable source template over allocation tuning"
+)]
 fn caller_budget_does_not_advance_past_hidden_results() {
     let root = tempfile::tempdir().unwrap();
     fs::write(
@@ -797,6 +889,14 @@ fn caller_budget_does_not_advance_past_hidden_results() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
+#[expect(
+    clippy::format_collect,
+    reason = "by design: the fixture generator favors a readable source template over allocation tuning"
+)]
 fn caller_pagination_applies_to_each_scope() {
     let root = tempfile::tempdir().unwrap();
     for name in ["first", "second"] {
@@ -841,6 +941,10 @@ fn caller_pagination_applies_to_each_scope() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn qualified_grok_ignores_unrelated_candidates_above_the_target_read_cap() {
     let root = tempfile::tempdir().unwrap();
     fs::write(
@@ -891,7 +995,7 @@ fn mcp_startup_rejects_invalid_explicit_scopes() {
             .output()
             .unwrap();
         assert!(!output.status.success(), "accepted {}", scope.display());
-        assert!(output.stdout.is_empty());
-        assert!(!output.stderr.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
+        assert_ne!(output.stderr, [] as [u8; 0]);
     }
 }

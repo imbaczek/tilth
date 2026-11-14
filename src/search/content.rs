@@ -79,6 +79,14 @@ pub(super) fn search_capped(
 }
 
 /// Search each physical file once across scopes, before counting or capping hits.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn search_capped_with_visited(
     pattern: &str,
     scope: &Path,
@@ -99,6 +107,13 @@ fn search_capped_with_visited(
         reason: e.to_string(),
     })?;
 
+    let size_pattern = if is_regex {
+        pattern.to_owned()
+    } else {
+        regex_syntax::escape(pattern)
+    };
+    let check = super::size_check_matcher(&size_pattern);
+    let skipped_large = Mutex::new(Vec::new());
     let matches: Mutex<Vec<Match>> = Mutex::new(Vec::new());
     let local_visited = Mutex::new(HashSet::new());
     let visited = visited.unwrap_or(&local_visited);
@@ -117,6 +132,8 @@ fn search_capped_with_visited(
         let tests_found = &tests_found;
         let file_ledger = &file_ledger;
         let observed_paths = &observed_paths;
+        let skipped_large = &skipped_large;
+        let check = check.as_ref();
 
         Box::new(move |entry| {
             let Ok(entry) = entry else {
@@ -142,6 +159,9 @@ fn search_capped_with_visited(
             let file_size = match std::fs::metadata(path) {
                 Ok(meta) => {
                     if meta.len() > MAX_SEARCH_FILE_SIZE {
+                        if check.is_some_and(|check| super::oversized_holds(path, check)) {
+                            super::record(skipped_large, path);
+                        }
                         return ignore::WalkState::Continue;
                     }
                     meta.len()
@@ -153,13 +173,18 @@ fn search_capped_with_visited(
             // so the minified-check (when triggered) and the actual search
             // share a single kernel read — no double I/O, no TOCTOU window
             // between the heuristic and the search.
-            let Ok(bytes) = std::fs::read(path) else {
+            let Ok(bytes) = tilth_core::source::read(path) else {
                 return ignore::WalkState::Continue;
             };
 
+            let Some(text) = tilth_core::source::into_text(bytes) else {
+                return ignore::WalkState::Continue;
+            };
+            let bytes = tilth_core::source::strip_bom(&text).as_bytes();
+
             // Catch unmarked minified bundles above the content-check threshold.
             if file_size >= crate::lang::detection::MINIFIED_CHECK_THRESHOLD
-                && crate::lang::detection::is_minified_by_content(&bytes)
+                && crate::lang::detection::is_minified_by_content(bytes)
             {
                 return ignore::WalkState::Continue;
             }
@@ -191,7 +216,7 @@ fn search_capped_with_visited(
 
             let _ = searcher.search_slice(
                 matcher,
-                &bytes,
+                bytes,
                 UTF8(|line_num, line| {
                     file_matches.push(Match {
                         path: path.to_path_buf(),
@@ -285,6 +310,11 @@ fn search_capped_with_visited(
     all_matches.truncate(max_matches);
 
     Ok(SearchResult {
+        code_definitions: 0,
+        skipped_large: super::sorted(skipped_large),
+        skipped_for: pattern.to_owned(),
+        other_owners: Vec::new(),
+
         query: pattern.to_string(),
         scope: scope.to_path_buf(),
         matches: all_matches,
@@ -314,8 +344,8 @@ pub(super) fn preferred_path(candidate: &Path, current: &Path, canonical: &Path)
     if current == canonical {
         return false;
     }
-    let candidate = std::path::absolute(candidate).unwrap_or_else(|_| candidate.to_path_buf());
-    let current = std::path::absolute(current).unwrap_or_else(|_| current.to_path_buf());
+    let candidate = crate::search_scopes::absolute_path(candidate);
+    let current = crate::search_scopes::absolute_path(current);
     let candidate = candidate.to_string_lossy();
     let current = current.to_string_lossy();
     (candidate.len(), candidate.as_ref()) < (current.len(), current.as_ref())

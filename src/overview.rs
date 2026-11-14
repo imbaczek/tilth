@@ -1,11 +1,10 @@
 //! Project fingerprint for MCP initialization.
 //! Gives agents instant orientation without a tool call.
 
+use crate::git::Git;
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -46,8 +45,13 @@ pub fn fingerprint_page(root: &Path, recursive: bool, offset: i64, limit: usize)
     result.unwrap_or_default()
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "by design: the page limit is clamped to a positive value before constructing the page"
+)]
 fn fingerprint_inner(root: &Path, recursive: bool, offset: i64, limit: usize) -> String {
     let mut lines: Vec<String> = Vec::new();
+    let git_deadline = Instant::now() + GIT_LIMIT;
     let walk = walk_files(root, recursive);
 
     // Determine primary language
@@ -114,7 +118,7 @@ fn fingerprint_inner(root: &Path, recursive: bool, offset: i64, limit: usize) ->
             }
 
             // Git context
-            if let Some(git) = git_context(root) {
+            if let Some(git) = git_context(root, git_deadline) {
                 lines.push(format!("  git: {git}"));
             }
 
@@ -126,9 +130,9 @@ fn fingerprint_inner(root: &Path, recursive: bool, offset: i64, limit: usize) ->
             // Manifest line
             let mut manifest_line = format!("  manifest: {manifest}");
             if let Some(name) = &info.name {
-                write!(manifest_line, " ({name}").unwrap();
+                let _ = write!(manifest_line, " ({name}");
                 if let Some(version) = &info.version {
-                    write!(manifest_line, " v{version}").unwrap();
+                    let _ = write!(manifest_line, " v{version}");
                 }
                 manifest_line.push(')');
             }
@@ -139,7 +143,7 @@ fn fingerprint_inner(root: &Path, recursive: bool, offset: i64, limit: usize) ->
         if let Some(hot) = hot_files(root, &walk, primary_lang) {
             lines.push(format!("  hot (× = importers): {hot}"));
         }
-        if let Some(git) = git_context(root) {
+        if let Some(git) = git_context(root, git_deadline) {
             lines.push(format!("  git: {git}"));
         }
         if let Some(tests) = test_style(root, &walk, primary_lang) {
@@ -218,6 +222,10 @@ fn lang_display_name(lang: Lang) -> &'static str {
 // Source walk
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "by design: independent user options or walk completeness flags are modeled independently"
+)]
 struct WalkResult {
     lang_counts: HashMap<Lang, usize>,
     /// Source parent directories → per-language file counts
@@ -341,7 +349,9 @@ fn parse_cargo_toml(root: &Path) -> Option<ManifestInfo> {
         version: Option<String>,
     }
 
-    let content = fs::read_to_string(root.join("Cargo.toml")).ok()?;
+    let content = tilth_core::source::read_source(&root.join("Cargo.toml"))
+        .ok()
+        .flatten()?;
     let parsed: CargoToml = toml::from_str(&content).ok()?;
     let (name, version) = parsed.package.map_or((None, None), |p| (p.name, p.version));
     let mut deps: Vec<String> = parsed
@@ -349,7 +359,6 @@ fn parse_cargo_toml(root: &Path) -> Option<ManifestInfo> {
         .map(|d| d.into_iter().map(|(k, _)| k).collect())
         .unwrap_or_default();
     deps.sort();
-    deps.truncate(10);
     Some(ManifestInfo {
         name,
         version,
@@ -365,14 +374,15 @@ fn parse_package_json(root: &Path) -> Option<ManifestInfo> {
         dependencies: Option<serde_json::Map<String, serde_json::Value>>,
     }
 
-    let content = fs::read_to_string(root.join("package.json")).ok()?;
+    let content = tilth_core::source::read_source(&root.join("package.json"))
+        .ok()
+        .flatten()?;
     let parsed: PackageJson = serde_json::from_str(&content).ok()?;
     let mut deps: Vec<String> = parsed
         .dependencies
         .map(|d| d.into_iter().map(|(k, _)| k).collect())
         .unwrap_or_default();
     deps.sort();
-    deps.truncate(10);
     Some(ManifestInfo {
         name: parsed.name,
         version: parsed.version,
@@ -381,7 +391,9 @@ fn parse_package_json(root: &Path) -> Option<ManifestInfo> {
 }
 
 fn parse_go_mod(root: &Path) -> Option<ManifestInfo> {
-    let content = fs::read_to_string(root.join("go.mod")).ok()?;
+    let content = tilth_core::source::read_source(&root.join("go.mod"))
+        .ok()
+        .flatten()?;
     let mut name = None;
     let mut deps: Vec<String> = Vec::new();
     let mut in_require = false;
@@ -412,7 +424,6 @@ fn parse_go_mod(root: &Path) -> Option<ManifestInfo> {
     }
 
     deps.sort();
-    deps.truncate(10);
 
     Some(ManifestInfo {
         name,
@@ -433,7 +444,9 @@ fn parse_pyproject_toml(root: &Path) -> Option<ManifestInfo> {
         dependencies: Option<Vec<String>>,
     }
 
-    let content = fs::read_to_string(root.join("pyproject.toml")).ok()?;
+    let content = tilth_core::source::read_source(&root.join("pyproject.toml"))
+        .ok()
+        .flatten()?;
     let parsed: PyProject = toml::from_str(&content).ok()?;
     let project = parsed.project.unwrap_or_default();
     let mut deps: Vec<String> = project
@@ -449,7 +462,6 @@ fn parse_pyproject_toml(root: &Path) -> Option<ManifestInfo> {
         })
         .collect();
     deps.sort();
-    deps.truncate(10);
     Some(ManifestInfo {
         name: project.name,
         version: project.version,
@@ -465,54 +477,41 @@ fn parse_pyproject_toml(root: &Path) -> Option<ManifestInfo> {
 /// Best-effort: every git failure (spawn error, non-zero exit, timeout, I/O error)
 /// is intentionally swallowed into None — git context is a cosmetic fingerprint
 /// and must never break the primary read/search path.
-fn git_output(root: &Path, args: &[&str]) -> Option<String> {
-    let mut child = Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+fn git_context(root: &Path, deadline: Instant) -> Option<String> {
+    // One command gives both the branch and the changes. Every header line
+    // starts with `# `, and every other line is one changed file.
+    let status = Git::new(root, "status")
+        .args(&["--porcelain=v2", "--branch"])
+        .deadline(deadline)
+        .run()
         .ok()?;
+    let head = status
+        .lines()
+        .find_map(|line| line.strip_prefix("# branch.head "))?;
+    let changes = status
+        .lines()
+        .filter(|line| !line.starts_with("# "))
+        .count();
 
-    let deadline = Instant::now() + Duration::from_millis(200);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let out = child.stdout.take()?;
-                let s = std::io::read_to_string(out).ok()?;
-                let trimmed = s.trim().to_string();
-                return if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed)
-                };
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => return None,
-        }
-    }
-}
+    let branch = if head == "(detached)" {
+        Git::new(root, "rev-parse")
+            .args(&["--short", "HEAD"])
+            .deadline(deadline)
+            .run()
+            .ok()?
+            .trim()
+            .to_string()
+    } else {
+        head.to_string()
+    };
 
-fn git_context(root: &Path) -> Option<String> {
-    let branch = git_output(root, &["branch", "--show-current"])
-        .or_else(|| git_output(root, &["rev-parse", "--short", "HEAD"]))?;
-
-    let dirty_count = git_output(root, &["status", "--porcelain"]).map_or(0, |s| s.lines().count());
-
-    let dirty_str = if dirty_count == 0 {
+    let dirty_str = if changes == 0 {
         "clean".to_string()
     } else {
-        format!("{dirty_count} uncommitted files")
+        format!(
+            "{changes} uncommitted {}",
+            crate::format::noun(changes, "file", "files")
+        )
     };
 
     Some(format!("branch {branch}, {dirty_str}"))
@@ -576,7 +575,8 @@ fn test_style(root: &Path, walk: &WalkResult, primary_lang: Option<Lang>) -> Opt
             .take(5)
             .any(|(path, _)| {
                 let full = root.join(path);
-                fs::read_to_string(&full).is_ok_and(|content| content.contains("#[cfg(test)]"))
+                crate::read::source::text(&full)
+                    .is_ok_and(|content| content.contains("#[cfg(test)]"))
             });
         if has_cfg_test {
             styles.push("in-source #[cfg(test)]".to_string());
@@ -614,7 +614,7 @@ fn hot_files(root: &Path, walk: &WalkResult, primary_lang: Option<Lang>) -> Opti
             break;
         }
         let full = root.join(rel_path);
-        let Ok(content) = fs::read_to_string(&full) else {
+        let Ok(content) = crate::read::source::text(&full) else {
             continue;
         };
 
@@ -695,11 +695,10 @@ fn hot_files(root: &Path, walk: &WalkResult, primary_lang: Option<Lang>) -> Opti
                 .max_by(|(a_sym, a_c), (b_sym, b_c)| a_c.cmp(b_c).then(b_sym.cmp(a_sym)))
                 .map(|(sym, _)| sym);
 
-            if let Some(sym) = top_sym {
-                format!("{rel_str}({sym}) ×{count}")
-            } else {
-                format!("{rel_str} ×{count}")
-            }
+            top_sym.map_or_else(
+                || format!("{rel_str} ×{count}"),
+                |sym| format!("{rel_str}({sym}) ×{count}"),
+            )
         })
         .collect();
 
@@ -709,6 +708,8 @@ fn hot_files(root: &Path, walk: &WalkResult, primary_lang: Option<Lang>) -> Opti
         Some(parts.join(", "))
     }
 }
+
+const GIT_LIMIT: Duration = Duration::from_millis(200);
 
 // ---------------------------------------------------------------------------
 // Tests

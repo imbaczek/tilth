@@ -44,6 +44,10 @@ pub(super) fn calls(parsed: &ParsedFile) -> (Vec<Call>, Vec<String>) {
     );
     (out, problems)
 }
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn visit(
     node: Node<'_>,
     source: &str,

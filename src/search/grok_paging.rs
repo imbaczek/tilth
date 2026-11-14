@@ -74,18 +74,15 @@ pub(super) fn section_siblings(
         }
         None
     }
-    let qualified;
-    let candidates = if let Some(owner) = owner {
-        // Use the full qualified owner and exact AST order; never fall back to
-        // another same-named owner when the outline has a depth limit.
-        qualified = crate::lang::outline::qualified_declarations(content, lang, owner, None, true)
+    let qualified = owner.map(|owner| {
+        crate::lang::outline::qualified_declarations(content, lang, owner, None, true)
             .into_iter()
             .map(|(entry, _)| entry)
-            .collect::<Vec<_>>();
-        qualified.as_slice()
-    } else {
+            .collect::<Vec<_>>()
+    });
+    let candidates = qualified.as_deref().unwrap_or_else(|| {
         parent(entries, target).map_or(entries, |entry| entry.children.as_slice())
-    };
+    });
     candidates
         .iter()
         .filter(|entry| {
@@ -109,6 +106,10 @@ pub(super) fn section_siblings(
         .collect()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
 pub(crate) fn section_page(
     target: &str,
     scope: &Path,
@@ -134,6 +135,14 @@ pub(crate) fn section_page(
     ))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn format_page(
     result: &GrokResult,
     selector: &str,

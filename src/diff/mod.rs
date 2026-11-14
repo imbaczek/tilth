@@ -4,12 +4,18 @@ pub mod overlay;
 pub mod parse;
 
 use std::collections::HashSet;
+use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 use rayon::prelude::*;
 
-use crate::types::OutlineKind;
+use tilth_core::error::TilthError;
+use tilth_core::search::walk::{Walk, WalkConfig};
+use tilth_core::source::OpenFile;
+use tilth_core::types::OutlineKind;
+
+use crate::git::{self, Git, GitError};
+use crate::read;
 
 #[derive(Debug)]
 pub enum DiffSource {
@@ -24,6 +30,8 @@ pub enum DiffSource {
 #[derive(Debug)]
 pub struct FileDiff {
     pub path: PathBuf,
+    /// The old side's path, when the patch names it apart from `path`: a
+    /// rename, or a file of a pair outside git.
     pub old_path: Option<PathBuf>,
     pub status: FileStatus,
     pub hunks: Vec<Hunk>,
@@ -48,11 +56,12 @@ pub struct Hunk {
     pub lines: Vec<DiffLine>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DiffLine {
-    /// Actual source line for rendered attribution (old side for removals).
-    pub line: Option<u32>,
     pub kind: DiffLineKind,
+    /// The line's number in the old file for a removed line, in the new file
+    /// otherwise.
+    pub line: u32,
     pub content: String,
 }
 
@@ -65,11 +74,16 @@ pub enum DiffLineKind {
 
 #[derive(Debug)]
 pub struct DiffSymbol {
-    pub entry: crate::types::OutlineEntry,
+    pub entry: tilth_core::types::OutlineEntry,
     pub identity: SymbolIdentity,
+    /// The enclosing types and modules as shown, such as
+    /// `<Foo as fmt::Display>`. Empty at top level.
+    pub parent: String,
     pub content_hash: u64,
     pub structural_hash: u64,
-    pub signature_hash: u64,
+    /// Hash of the declaration header's tokens, so a header that is only
+    /// reformatted keeps its key.
+    pub signature_key: u64,
     pub source_text: String,
 }
 
@@ -80,23 +94,49 @@ pub struct SymbolIdentity {
     pub name: String,
 }
 
+/// First and last line of a symbol, 1-based and inclusive.
+pub type Span = (u32, u32);
+
 #[derive(Debug)]
 pub struct SymbolChange {
     pub name: String,
+    /// The enclosing types and modules, joined by `::`. Empty at top level.
+    pub parent: String,
     pub kind: OutlineKind,
     pub change: ChangeType,
     pub match_confidence: MatchConfidence,
-    pub line: u32,
-    pub old_line: Option<u32>,
-    pub structural_hash: u64,
+    pub old_span: Option<Span>,
+    pub new_span: Option<Span>,
     pub old_sig: Option<String>,
     pub new_sig: Option<String>,
-    pub size_delta: Option<(u32, u32)>,
+    /// The patch lines inside this symbol and inside no smaller changed one.
+    pub lines: Vec<DiffLine>,
 }
 
-/// Internal attribution key: overloads and same-named methods stay distinct.
-pub(crate) fn symbol_key(change: &SymbolChange) -> String {
-    format!("{}@{}", change.name, change.line)
+impl SymbolChange {
+    /// `Type::method` for a member, the bare name at top level. Two methods
+    /// of the same name in different types stay apart.
+    #[must_use]
+    pub fn qualified_name(&self) -> String {
+        if self.parent.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}::{}", self.parent, self.name)
+        }
+    }
+
+    /// Whether `name` names this symbol: its qualified name, spelled with
+    /// `::` or `.`, or its bare name.
+    #[must_use]
+    pub fn answers_to(&self, name: &str) -> bool {
+        self.name == name || self.qualified_name() == name.replace('.', "::")
+    }
+
+    /// The span to show: the new one, or the old one for a symbol that is gone.
+    #[must_use]
+    pub fn span(&self) -> Span {
+        self.new_span.or(self.old_span).unwrap_or((0, 0))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -119,13 +159,24 @@ pub enum MatchConfidence {
     Ambiguous(u32),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct FileOverlay {
     pub path: PathBuf,
+    /// The old side's path, when it differs from `path`.
+    pub old_path: Option<PathBuf>,
     pub symbol_changes: Vec<SymbolChange>,
-    pub attributed_hunks: Vec<(String, Vec<DiffLine>)>,
+    /// Patch lines outside every changed symbol: all of them for a file
+    /// with no outline.
+    pub other_lines: Vec<DiffLine>,
+    /// Added and removed lines in the file's patch.
+    pub added: usize,
+    pub removed: usize,
     pub conflicts: Vec<Conflict>,
-    pub new_content: Option<String>,
+    /// A lockfile or other generated file, summarized by its line counts.
+    pub is_generated: bool,
+    pub is_binary: bool,
+    /// Why the file has no symbols when a side of it could not be read.
+    pub read_error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -156,6 +207,17 @@ pub fn resolve_source(
     patch: Option<&str>,
     log: Option<&str>,
 ) -> Result<DiffSource, String> {
+    // `source` and `log` name a revision or range and go to git as
+    // arguments. One that starts with `-` would be read as an option, and
+    // `--output=<path>` makes git overwrite that file.
+    for (name, value) in [("source", source), ("log", log)] {
+        if value.is_some_and(|v| v.starts_with('-')) {
+            return Err(format!(
+                "{name} must not start with '-': name a revision or range such as \
+                 HEAD~1 or main..feature"
+            ));
+        }
+    }
     if let Some(p) = patch {
         return Ok(DiffSource::Patch(PathBuf::from(p)));
     }
@@ -173,58 +235,168 @@ pub fn resolve_source(
         let ds = match s {
             "staged" => DiffSource::GitStaged,
             "uncommitted" | "working" => DiffSource::GitUncommitted,
-            r => DiffSource::GitRef(r.to_string()),
+            r => DiffSource::GitRef(expand_parent_shorthand(r)?),
         };
         return Ok(ds);
     }
     Ok(DiffSource::GitUncommitted)
 }
 
+/// Spell git's parent shorthands as the range they mean, so the patch and
+/// the content of both sides come from the same two revisions: `X^!` and
+/// `X^-` are `X^..X`, and `X^-N` is `X^N..X`. `X^@` names every parent of
+/// `X` and no second side, so it is refused. Any other revision is kept.
+fn expand_parent_shorthand(rev: &str) -> Result<String, String> {
+    if let Some(commit) = rev.strip_suffix("^@") {
+        return Err(format!(
+            "'{rev}' names every parent of a commit; use {commit}^! to see what the commit changed"
+        ));
+    }
+    if let Some(commit) = rev.strip_suffix("^!") {
+        return Ok(format!("{commit}^..{commit}"));
+    }
+    if let Some((commit, n)) = rev.rsplit_once("^-") {
+        if n.bytes().all(|b| b.is_ascii_digit()) {
+            let n = if n.is_empty() { "1" } else { n };
+            return Ok(format!("{commit}^{n}..{commit}"));
+        }
+    }
+    Ok(rev.to_string())
+}
+
+/// Where one side of a diff reads a file's content from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Side {
+    /// A committed blob: `git show <rev>:<path>`.
+    Rev(String),
+    /// The staged blob: `git show :<path>`.
+    Index,
+    /// The file in the working tree.
+    WorkingTree,
+    /// A file named outside git (`a`/`b` file-to-file diffs).
+    File(PathBuf),
+    /// No content to read (a patch file names no revisions).
+    Unavailable,
+}
+
+/// The old and new side of a diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Sides {
+    pub old: Side,
+    pub new: Side,
+}
+
+/// Decide where each side of `source` reads content from. This is the one
+/// place that knows what a revision range means:
+/// - `a..b` compares `a` with `b`, and `a...b` compares the merge base of
+///   `a` and `b` with `b`, as `git diff` does. An empty end means `HEAD`.
+/// - A single revision compares it with the working tree.
+/// - Before the first commit, `HEAD` is the empty tree.
+fn resolve_sides(source: &DiffSource, repo: &Path) -> Result<Sides, GitError> {
+    let or_head = |rev: &str| {
+        if rev.is_empty() {
+            "HEAD".to_string()
+        } else {
+            rev.to_string()
+        }
+    };
+    Ok(match source {
+        DiffSource::GitUncommitted => Sides {
+            old: Side::Rev(head_or_empty_tree(repo)?),
+            new: Side::WorkingTree,
+        },
+        DiffSource::GitStaged => Sides {
+            old: Side::Rev(head_or_empty_tree(repo)?),
+            new: Side::Index,
+        },
+        DiffSource::GitRef(r) => {
+            if let Some((a, b)) = r.split_once("...") {
+                let (a, b) = (or_head(a), or_head(b));
+                Sides {
+                    old: Side::Rev(git::merge_base(repo, &a, &b)?),
+                    new: Side::Rev(b),
+                }
+            } else if let Some((a, b)) = r.split_once("..") {
+                Sides {
+                    old: Side::Rev(or_head(a)),
+                    new: Side::Rev(or_head(b)),
+                }
+            } else {
+                Sides {
+                    old: Side::Rev(r.clone()),
+                    new: Side::WorkingTree,
+                }
+            }
+        }
+        DiffSource::Files(a, b) => Sides {
+            old: Side::File(a.clone()),
+            new: Side::File(b.clone()),
+        },
+        DiffSource::Patch(_) | DiffSource::Log(_) => Sides {
+            old: Side::Unavailable,
+            new: Side::Unavailable,
+        },
+    })
+}
+
+/// `HEAD`, or the empty tree in a repository with no commit yet.
+fn head_or_empty_tree(repo: &Path) -> Result<String, GitError> {
+    let head = Git::new(repo, "rev-parse")
+        .args(&["--verify", "--quiet", "HEAD^{commit}"])
+        .run();
+    match head {
+        Ok(_) => Ok("HEAD".to_string()),
+        Err(_) => git::empty_tree(repo),
+    }
+}
+
 /// Execute a git diff command and return raw unified diff output.
 ///
-/// Git runs inside `repo` when one is provided (the caller's checkout);
-/// otherwise in the process cwd, exactly as before `repo` existed.
-fn run_git_diff_scoped(
-    source: &DiffSource,
-    repo: Option<&Path>,
-    scope: Option<&str>,
-) -> Result<String, String> {
-    run_git_diff_query(source, repo, scope, &[], &[])
+/// Git runs inside `repo`. `sides` are `source`'s, from
+/// `resolve_sides`: an uncommitted diff compares the working tree with the
+/// old side they already name.
+fn run_git_diff(source: &DiffSource, sides: &Sides, repo: &Path) -> Result<String, String> {
+    run_git_diff_query(source, sides, repo, &[], &[])
 }
 
 fn run_git_diff_query(
     source: &DiffSource,
-    repo: Option<&Path>,
-    scope: Option<&str>,
-    extra: &[String],
+    sides: &Sides,
+    repo: &Path,
+    extra: &[&str],
     paths: &[PathBuf],
 ) -> Result<String, String> {
-    use std::process::Command;
-
     match source {
         DiffSource::Log(_) => {
             return Err("log mode should not call run_git_diff directly".to_string());
         }
         DiffSource::Patch(path) => {
+            // A patch may come through a pipe, as `--patch <(git diff)`
+            // hands it over, so this read waits for the writer on purpose.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "by design: a patch may come through a pipe, so this read waits for its writer"
+            )]
             let content = std::fs::read_to_string(path)
                 .map_err(|e| format!("failed to read patch file: {e}"))?;
             return Ok(content);
         }
+        // `git diff --no-index` exits 1 for a file it cannot access, the
+        // code it also gives for files that differ, so its patch would be
+        // empty and read as "No changes." (#358). Each side opens first.
+        DiffSource::Files(fa, fb) => {
+            for path in [fa, fb] {
+                open_side(&repo.join(path)).map_err(|e| e.to_string())?;
+            }
+        }
         _ => {}
     }
 
-    let mut cmd = Command::new("git");
-    if let Some(dir) = repo {
-        cmd.current_dir(dir);
-    }
     // Pin the output shape. User git config can otherwise swap in an external
-    // diff tool, colour the patch, drop or rename the `a/` `b/` prefixes,
-    // make paths cwd-relative, or blank out empty context lines — every one
-    // of which the parser misreads as "no changes" or a wrong path (#208).
-    cmd.args(["-c", "core.quotePath=false"]);
-    cmd.args(["-c", "diff.suppressBlankEmpty=false"]);
-    cmd.arg("diff");
-    cmd.args([
+    // diff tool, colour the patch, drop or rename the `a/` `b/` prefixes, or
+    // make paths cwd-relative, and the parser misreads each one as "no
+    // changes" or a wrong path (#208). The runner pins the rest.
+    let git = Git::new(repo, "diff").args(&[
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
@@ -232,485 +404,269 @@ fn run_git_diff_query(
         "--src-prefix=a/",
         "--dst-prefix=b/",
     ]);
-    cmd.args(extra);
-
-    match source {
+    let git = match source {
         DiffSource::GitUncommitted => {
             // working tree vs HEAD (unstaged + staged)
-            cmd.arg("HEAD");
+            let Side::Rev(head) = &sides.old else {
+                return Err("an uncommitted diff compares with a revision".to_string());
+            };
+            git.revision(head)
         }
-        DiffSource::GitStaged => {
-            cmd.arg("--staged");
-        }
-        DiffSource::GitRef(r) => {
-            cmd.arg(r);
-        }
-        DiffSource::Files(fa, fb) => {
-            cmd.arg("--no-index").arg("--").arg(fa).arg(fb);
-        }
+        DiffSource::GitStaged => git.args(&["--staged"]),
+        DiffSource::GitRef(r) => git.revision(r),
+        // `git diff --no-index` exits 1 when the files differ. Any other
+        // failure is an error.
+        DiffSource::Files(fa, fb) => git.args(&["--no-index"]).path(fa).path(fb).success_on(1),
         // Patch and Log are handled above
         DiffSource::Patch(_) | DiffSource::Log(_) => unreachable!(),
-    }
-
-    if !matches!(source, DiffSource::Files(..)) {
-        if !paths.is_empty() {
-            cmd.arg("--");
-            for path in paths {
-                cmd.arg(format!(":(literal){}", path.display()));
-            }
-        } else if let Some(scope) = scope {
-            let paths = scoped_git_paths(source, repo, scope)?;
-            if paths.is_empty() {
-                return Ok(String::new());
-            }
-            cmd.arg("--");
-            for path in paths {
-                cmd.arg(format!(":(literal){}", path.display()));
-            }
-        }
-    }
-
-    let output = cmd
-        .output()
-        .map_err(|e| format!("failed to run git diff: {e}"))?;
-
-    // `git diff --no-index` exits 1 when the files differ; every other variant
-    // exits 0 on success. Anything else is a git error, and parsing its empty
-    // stdout would report "No changes." for a diff that was never produced.
-    let ok = match source {
-        DiffSource::Files(..) => matches!(output.status.code(), Some(0 | 1)),
-        _ => output.status.success(),
     };
-    if !ok {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "git diff failed ({}): {}",
-            output.status,
-            stderr.trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let git = git.args(extra);
+    let literal_paths: Vec<_> = paths
+        .iter()
+        .map(|path| PathBuf::from(format!(":(literal){}", path.display())))
+        .collect();
+    let git = literal_paths.iter().fold(git, |git, path| git.path(path));
+    git.run().map_err(|e| e.to_string())
 }
 
-/// Select changed paths with a cheap name/status query before requesting patches.
-/// Include both sides of renames so old-path scopes keep the rename.
+/// Open one side of a file pair the way a read opens it, so a side that is
+/// missing or unreadable fails with the read's error. A directory is left to
+/// git, which walks it.
+fn open_side(path: &Path) -> Result<(), TilthError> {
+    let meta = fs::metadata(path).map_err(|e| read::path_error(path, e))?;
+    if !meta.is_dir() {
+        OpenFile::open(path).map_err(|e| read::path_error(path, e))?;
+    }
+    Ok(())
+}
+
+/// Parse a patch and build one overlay per file, then match moves across
+/// files.
+fn build_overlays(raw: &str, sides: &Sides, repo: &Path) -> Vec<FileOverlay> {
+    let file_diffs = parse::parse_unified_diff(raw);
+    // Each FileDiff is independent and `compute_overlay` builds its own
+    // tree-sitter parsers, so no shared mutable state crosses workers.
+    let mut overlays: Vec<FileOverlay> = file_diffs
+        .par_iter()
+        .map(|fd| overlay::compute_overlay(fd, sides, repo))
+        .collect();
+    overlay::cross_file_matching(&mut overlays);
+    overlays
+}
+
+/// Select paths from Git's cheap name/status output before reading patches or blobs.
 fn scoped_git_paths(
     source: &DiffSource,
-    repo: Option<&Path>,
-    scope: &str,
+    sides: &Sides,
+    repo: &Path,
+    scope: &ScopeSpec,
 ) -> Result<Vec<PathBuf>, String> {
-    let mut cmd = Command::new("git");
-    if let Some(dir) = repo {
-        cmd.current_dir(dir);
-    }
-    cmd.args([
-        "-c",
-        "core.quotePath=false",
-        "diff",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-color",
-        "--no-relative",
-        "--name-status",
-        "-z",
-    ]);
-    match source {
-        DiffSource::GitUncommitted => {
-            cmd.arg("HEAD");
-        }
-        DiffSource::GitStaged => {
-            cmd.arg("--staged");
-        }
-        DiffSource::GitRef(reference) => {
-            cmd.arg(reference);
-        }
-        _ => unreachable!(),
-    }
-    let output = cmd
-        .output()
-        .map_err(|e| format!("failed to run git diff: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git diff failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-
-    let fields: Vec<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
-    let mut changes = Vec::new();
-    let mut i = 0;
-    while i + 1 < fields.len() {
-        let status = fields[i];
-        i += 1;
-        let old = PathBuf::from(String::from_utf8_lossy(fields[i]).into_owned());
-        i += 1;
-        let new = if status
-            .first()
-            .is_some_and(|kind| matches!(kind, b'R' | b'C'))
-            && i < fields.len()
-        {
-            let path = PathBuf::from(String::from_utf8_lossy(fields[i]).into_owned());
-            i += 1;
-            Some(path)
+    let raw = run_git_diff_query(source, sides, repo, &["--name-status", "-z"], &[])?;
+    let mut fields = raw.split('\0').filter(|field| !field.is_empty());
+    let mut files = Vec::new();
+    while let Some(status) = fields.next() {
+        let Some(old) = fields.next() else {
+            break;
+        };
+        let (path, old_path) = if status.starts_with(['R', 'C']) {
+            let Some(new) = fields.next() else {
+                break;
+            };
+            (PathBuf::from(new), Some(PathBuf::from(old)))
         } else {
-            None
+            (PathBuf::from(old), None)
         };
-        changes.push((old, new));
+        files.push(FileOverlay {
+            path,
+            old_path,
+            ..FileOverlay::default()
+        });
     }
-
-    let has_changes = !changes.is_empty();
-    let directory = directory_scope_path(scope, repo).and_then(|(path, exists)| {
-        (exists
-            || scope.ends_with('/')
-            || changes.iter().any(|(old, new)| {
-                is_path_descendant(old, &path)
-                    || new
-                        .as_deref()
-                        .is_some_and(|new| is_path_descendant(new, &path))
-            }))
-        .then_some(path)
-    });
-    let file = scope.split_once(':').map_or(scope, |(file, _)| file);
+    if files.iter().all(|file| scope.hit(file).is_none()) {
+        return Ok(Vec::new());
+    }
+    let indices = match scope.select(files.iter())? {
+        Selection::File(index) => vec![index],
+        Selection::Files(indices) => indices,
+        Selection::Nothing => Vec::new(),
+    };
     let mut paths = Vec::new();
-    for (old, new) in changes {
-        let matches = |path: &Path| {
-            if let Some(directory) = &directory {
-                path.starts_with(directory)
-            } else {
-                let path = path.to_string_lossy();
-                path == file || path.ends_with(file)
-            }
-        };
-        if matches(&old) || new.as_deref().is_some_and(matches) {
-            paths.push(old);
-            if let Some(new) = new {
-                paths.push(new);
-            }
-        }
+    for index in indices {
+        paths.push(files[index].path.clone());
+        paths.extend(files[index].old_path.clone());
     }
-    if paths.is_empty() && has_changes && directory.is_none() {
-        return Err(format!("file '{file}' not found in diff"));
-    }
-    paths.sort_unstable();
+    paths.sort();
     paths.dedup();
     Ok(paths)
 }
 
+fn build_scoped_overlays(
+    source: &DiffSource,
+    sides: &Sides,
+    repo: &Path,
+    scope: Option<&ScopeSpec>,
+) -> Result<(Vec<FileOverlay>, Option<String>, bool), String> {
+    let Some(scope) = scope.filter(|_| {
+        matches!(
+            source,
+            DiffSource::GitUncommitted | DiffSource::GitStaged | DiffSource::GitRef(_)
+        )
+    }) else {
+        let raw = run_git_diff(source, sides, repo)?;
+        let has_text = !raw.trim().is_empty();
+        return Ok((build_overlays(&raw, sides, repo), None, has_text));
+    };
+    let paths = scoped_git_paths(source, sides, repo, scope)?;
+    if paths.is_empty() {
+        return Ok((Vec::new(), None, false));
+    }
+    let raw = run_git_diff_query(source, sides, repo, &[], &paths)?;
+    let mut files = build_overlays(&raw, sides, repo);
+    let selected: HashSet<_> = files.iter().map(|file| file.path.clone()).collect();
+    let warning = extend_move_candidates(&mut files, source, sides, repo)?;
+    overlay::cross_file_matching(&mut files);
+    files.retain(|file| selected.contains(&file.path));
+    Ok((files, warning, !raw.trim().is_empty()))
+}
+
 /// Full diff orchestrator — parse → overlay → format pipeline.
 ///
-/// `repo` anchors every git command and working-tree read to the caller's
-/// checkout. `None` keeps the process-cwd behavior (CLI, or an MCP call with
-/// no `root` arg).
-pub fn diff(
-    source: &DiffSource,
-    repo: Option<&Path>,
-    scope: Option<&str>,
-    search: Option<&str>,
-    blast: bool,
-    expand: usize,
-    budget: Option<u64>,
-) -> Result<String, String> {
-    diff_inner(
-        source, repo, scope, search, blast, expand, budget, None, false,
-    )
-}
-
-/// Page files, symbol/hunk blocks, or commits according to the selected diff view.
-pub fn diff_paginated(
-    source: &DiffSource,
-    repo: Option<&Path>,
-    scope: Option<&str>,
-    search: Option<&str>,
-    blast: bool,
-    expand: usize,
-    budget: Option<u64>,
-    value: Option<(i64, Option<usize>)>,
-    mcp: bool,
-) -> Result<String, String> {
-    let page = value.map(crate::listing::Page::from_tuple).transpose()?;
-    diff_inner(
-        source, repo, scope, search, blast, expand, budget, page, mcp,
-    )
-}
-
+/// `base` is the caller's checkout: the CLI's working directory, or the MCP
+/// call's `root` or the server's root. It picks the repository every git
+/// command and working-tree read runs in, a file pair or patch diff runs
+/// git there too, and a relative `scope` resolves against it. A `scope`
+/// outside that repository diffs the repository it lies in.
+///
+/// `blast` warns about the callers of each symbol whose signature changed,
+/// found by a walk that `blast` configures; `None` skips the warnings.
+///
+/// `expand` adds the patch lines of the first `expand` changed symbols below
+/// an overview. A file scope already shows every symbol's lines, and a log
+/// lists symbols only, so neither takes it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn diff_inner(
     source: &DiffSource,
-    repo: Option<&Path>,
+    base: &Path,
     scope: Option<&str>,
     search: Option<&str>,
-    blast: bool,
-    _expand: usize,
-    requested_budget: Option<u64>,
-    page: Option<crate::listing::Page>,
-    mcp: bool,
+    blast: Option<WalkConfig>,
+    expand: usize,
+    budget: Option<u64>,
+    page: Option<(crate::listing::Page, bool)>,
 ) -> Result<String, String> {
-    let budget = if page.is_some() {
-        None
-    } else {
-        requested_budget
-    };
-    // Git emits repository-relative paths even when invoked in a subdirectory.
-    // Anchor both blob and working-tree reads to the same repository root.
-    let git_root = if matches!(
-        source,
-        DiffSource::GitUncommitted
-            | DiffSource::GitStaged
-            | DiffSource::GitRef(_)
-            | DiffSource::Log(_)
-    ) {
-        let mut cmd = Command::new("git");
-        if let Some(repo) = repo {
-            cmd.current_dir(repo);
+    // Git prints paths from the top of the repository, so every git command
+    // and working-tree read runs there, even from a subdirectory.
+    let (callers_root, toplevel) = match source {
+        DiffSource::Files(..) | DiffSource::Patch(_) => (base.to_path_buf(), None),
+        _ => {
+            let (callers_root, top) = checkout(base, scope)?;
+            (callers_root, Some(top))
         }
-        let output = cmd
-            .args(["rev-parse", "--show-toplevel"])
-            .output()
-            .map_err(|e| format!("failed to locate repository: {e}"))?;
-        if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
-        }
-        Some(PathBuf::from(
-            String::from_utf8_lossy(&output.stdout).trim(),
-        ))
-    } else {
-        None
     };
-    let repo = git_root.as_deref().or(repo);
-    let normalized_scope = scope.map(|scope| {
-        let (path, symbol) = scope
-            .split_once(':')
-            .map_or((scope, None), |(path, symbol)| (path, Some(symbol)));
-        let path = Path::new(path);
-        let path = repo
-            .and_then(|root| path.strip_prefix(root).ok())
-            .unwrap_or(path);
-        let path: PathBuf = path
-            .components()
-            .filter(|c| !matches!(c, std::path::Component::CurDir))
-            .collect();
-        let path = if path.as_os_str().is_empty() {
-            PathBuf::from(".")
-        } else {
-            path
-        };
-        let path = path.to_string_lossy();
-        symbol.map_or_else(|| path.to_string(), |symbol| format!("{path}:{symbol}"))
-    });
-    let scope = normalized_scope.as_deref();
+    let repo = toplevel.as_deref().unwrap_or(base);
+    let scope = scope.map(|s| ScopeSpec::new(s, base, toplevel.as_deref()));
+
     // Log mode has its own pipeline.
     if let DiffSource::Log(range) = source {
-        return diff_log(range, repo, scope, requested_budget, page, mcp);
+        return diff_log(range, repo, scope.as_ref(), budget, page);
     }
 
-    let raw = run_git_diff_scoped(source, repo, scope)?;
-    if raw.is_empty() {
-        if let Some(scope) = scope {
-            let path = scope.split_once(':').map_or(scope, |(path, _)| path);
-            let disk = repo.map_or_else(|| PathBuf::from(path), |repo| repo.join(path));
-            if !disk.exists() && !scope.ends_with('/') {
-                return Err(format!("file '{path}' not found in diff"));
+    let sides = resolve_sides(source, repo).map_err(|e| e.to_string())?;
+    let (mut files, move_warning, has_text) =
+        build_scoped_overlays(source, &sides, repo, scope.as_ref())?;
+    // A patch with text in it but no file header is not a clean result.
+    if let DiffSource::Patch(path) = source {
+        if files.is_empty() && has_text {
+            return Err(format!(
+                "{} names no file: a unified diff has a `--- ` and a `+++ ` line before each file's hunks",
+                path.display()
+            ));
+        }
+    }
+    if files.is_empty() && scope.is_none() {
+        return Ok("No changes.".to_string());
+    }
+
+    // Scope selects one file for a detail view, or the files under a
+    // directory for an overview. Moves were matched across every file first,
+    // so a symbol moved in from outside the scope still reads as moved.
+    let mut detail_fn: Option<&str> = None;
+    let mut detail = false;
+    if let Some(spec) = &scope {
+        match spec.select(files.iter())? {
+            Selection::File(i) => {
+                files = vec![files.swap_remove(i)];
+                detail = true;
+                detail_fn = spec.function.as_deref();
+            }
+            Selection::Files(keep) => {
+                if let Some(f) = &spec.function {
+                    return Err(spec.function_needs_a_file(f));
+                }
+                files = files
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, f)| keep.contains(&i).then_some(f))
+                    .collect();
+            }
+            Selection::Nothing => {
+                return Ok(page.map_or_else(
+                    || format!("No changes in {}.", spec.raw),
+                    |(page, mcp)| {
+                        page.render(&format!("No changes in {}.", spec.raw), &[], "files", mcp)
+                    },
+                ))
             }
         }
-        return Ok(if let Some(page) = page {
-            crate::listing::finish(
-                &page.render("# Diff: no changes", &[], "files", mcp),
-                requested_budget,
-            )
-        } else {
-            "No changes.".to_string()
-        });
     }
+    // Signature warnings count every selected file, before the search
+    // filter narrows them.
+    let mut warnings = overlay::signature_warnings(&files);
+    warnings.extend(move_warning);
 
-    // 1. Parse raw unified diff.
-    let mut file_diffs = parse::parse_unified_diff(&raw);
-    let directory_scope = scope
-        .and_then(|scope| directory_scope_path(scope, repo))
-        .and_then(|(directory, exists)| {
-            (exists
-                || scope.is_some_and(|scope| scope.ends_with('/'))
-                || file_diffs_have_descendant_paths(&file_diffs, &directory))
-            .then_some(directory)
-        });
-    if let Some(scope) = scope {
-        let path = scope.split_once(':').map_or(scope, |(path, _)| path);
-        file_diffs.retain(|fd| {
-            let matches = |file: &Path| {
-                directory_scope.as_ref().map_or_else(
-                    || file.to_string_lossy().ends_with(path),
-                    |directory| file.starts_with(directory),
-                )
-            };
-            matches(&fd.path) || fd.old_path.as_deref().is_some_and(matches)
-        });
-    }
-    if file_diffs.is_empty() {
-        return Ok(if let Some(page) = page {
-            crate::listing::finish(
-                &page.render("# Diff: no changes", &[], "files", mcp),
-                requested_budget,
-            )
-        } else {
-            "No changes.".to_string()
-        });
-    }
-
-    // 2. Build structural overlays in parallel — each FileDiff is independent
-    // and `compute_overlay` constructs its own tree-sitter parser per call
-    // (see `lang::outline::get_outline_entries`), so no shared mutable state
-    // crosses worker boundaries.
-    let mut overlays: Vec<FileOverlay> = file_diffs
-        .par_iter()
-        .map(|fd| overlay::compute_overlay(fd, source, repo))
-        .collect();
-
-    // 3. Discover a bounded set of move candidates by changed-line names.
-    // Git returns only paths here; never fetch an unscoped patch as fallback.
-    let move_warning = if scope.is_some() {
-        extend_move_candidates(&mut overlays, source, repo)?
-    } else {
-        None
-    };
-    overlay::cross_file_matching(&mut overlays);
-    let selected_paths: HashSet<_> = file_diffs.iter().map(|fd| fd.path.clone()).collect();
-    overlays.retain(|overlay| selected_paths.contains(&overlay.path));
-    if let Some(directory) = &directory_scope {
-        overlays.retain(|overlay| overlay_matches_directory_scope(overlay, &file_diffs, directory));
-    }
-
-    // 4. Signature warnings.
-    let mut warnings = overlay::signature_warnings(&overlays);
-    if let Some(warning) = move_warning {
-        warnings.push(warning);
-    }
-
-    // 5. Search filter.
     if let Some(term) = search {
-        filter_by_search(&mut overlays, term);
-        if overlays.is_empty() {
-            return Ok(if let Some(page) = page {
-                crate::listing::finish(
-                    &page.render(
-                        &format!("# Diff: no changes matching '{term}'"),
-                        &[],
-                        "files",
-                        mcp,
-                    ),
-                    requested_budget,
-                )
-            } else {
-                format!("No changes matching '{term}'.")
-            });
+        files.retain_mut(|o| keep_search_matches(o, term));
+        if files.is_empty() {
+            return Ok(format!("No changes matching '{term}'."));
         }
     }
+    let overlays = files;
 
-    // 6. Blast radius.
-    if blast {
-        let mut blast_warnings = compute_blast(&overlays, repo);
+    if let Some(walk) = blast {
+        // Callers are counted under the caller's root, which may sit below
+        // the repository top that git commands run in, or under the
+        // scope's repository when the scope lies outside the root's.
+        let mut blast_warnings = compute_blast(&overlays, &callers_root, walk);
         warnings.append(&mut blast_warnings);
     }
 
-    // 7. Build file_meta parallel to overlays.
-    let file_meta: Vec<(&Path, bool, bool)> = overlays
-        .iter()
-        .map(|o| {
-            // Find the original FileDiff for this overlay to get is_generated/is_binary.
-            let fd = file_diffs.iter().find(|fd| fd.path == o.path);
-            let (is_generated, is_binary) =
-                fd.map_or((false, false), |f| (f.is_generated, f.is_binary));
-            (o.path.as_path(), is_generated, is_binary)
-        })
-        .collect();
-
-    // 8. Format based on scope.
     let label = source_label(source);
-    let mut output = match scope {
-        None => {
-            if let Some(page) = page {
-                format::format_overview_page(&overlays, &file_meta, &warnings, &label, page, mcp)
-            } else {
-                format::format_overview(&overlays, &file_meta, &warnings, &label, budget)
-            }
+    let mut output = if let Some((page, mcp)) = page {
+        if detail {
+            detail_fn.map_or_else(
+                || format::format_file_page(&overlays[0], page, mcp),
+                |f| format::format_function_page(&overlays[0], f, page, mcp),
+            )
+        } else {
+            format::format_overview_page(&overlays, &warnings, &label, page, mcp)
         }
-        Some(_) if directory_scope.is_some() => {
-            if let Some(page) = page {
-                format::format_overview_page(&overlays, &file_meta, &warnings, &label, page, mcp)
-            } else {
-                format::format_overview(&overlays, &file_meta, &warnings, &label, budget)
-            }
-        }
-        Some(s) if s.contains(':') => {
-            // file:function scope
-            let (file_part, fn_name) = s.split_once(':').unwrap();
-            match overlays.iter().find(|o| {
-                let p = o.path.to_string_lossy();
-                p == file_part
-                    || p.ends_with(file_part)
-                    || file_diffs.iter().any(|fd| {
-                        fd.path == o.path
-                            && fd
-                                .old_path
-                                .as_ref()
-                                .is_some_and(|old| old.to_string_lossy().ends_with(file_part))
-                    })
-            }) {
-                Some(o) => {
-                    if let Some(page) = page {
-                        format::format_function_page(o, fn_name, page, mcp)
-                    } else {
-                        format::format_function_detail(o, fn_name)
-                    }
-                }
-                None => return Err(format!("file '{file_part}' not found in diff")),
-            }
-        }
-        Some(file) => {
-            match overlays.iter().find(|o| {
-                let p = o.path.to_string_lossy();
-                p == file
-                    || p.ends_with(file)
-                    || file_diffs.iter().any(|fd| {
-                        fd.path == o.path
-                            && fd
-                                .old_path
-                                .as_ref()
-                                .is_some_and(|old| old.to_string_lossy().ends_with(file))
-                    })
-            }) {
-                Some(o) => {
-                    if let Some(page) = page {
-                        format::format_file_page(o, page, mcp)
-                    } else {
-                        format::format_file_detail(o, budget)
-                    }
-                }
-                None if file == "." || overlays.iter().any(|o| o.path.starts_with(file)) => {
-                    if let Some(page) = page {
-                        format::format_overview_page(
-                            &overlays, &file_meta, &warnings, &label, page, mcp,
-                        )
-                    } else {
-                        format::format_overview(&overlays, &file_meta, &warnings, &label, budget)
-                    }
-                }
-                None => return Err(format!("file '{file}' not found in diff")),
-            }
-        }
+    } else if detail {
+        detail_fn.map_or_else(
+            || format::format_file_detail(&overlays[0], &warnings, budget),
+            |f| format::format_function_detail(&overlays[0], f),
+        )
+    } else {
+        format::format_overview(&overlays, &warnings, &label, expand, budget)
     };
 
-    if scope.is_some_and(|scope| {
-        overlays
-            .iter()
-            .any(|o| o.path == Path::new(scope.split_once(':').map_or(scope, |(path, _)| path)))
-    }) {
-        for warning in &warnings {
-            output.push('\n');
-            output.push_str(warning);
-            output.push('\n');
-        }
-    }
-
-    // 9. Conflict detection for uncommitted diffs.
+    // Conflict detection for uncommitted diffs.
     if matches!(source, DiffSource::GitUncommitted) {
         let mut all_conflicts = Vec::new();
         for overlay in &overlays {
@@ -730,146 +686,241 @@ fn diff_inner(
         }
     }
 
-    if page.is_some() {
-        let (navigation, body): (Vec<_>, Vec<_>) = output
-            .lines()
-            .partition(|line| line.starts_with("> Next page:"));
-        output = format!("{}\n{}", body.join("\n"), navigation.join("\n"));
-        output = crate::listing::finish(&output, requested_budget);
-    }
     Ok(output)
+}
+
+/// The directory blast counts callers under, and the repository top a git
+/// diff runs at.
+///
+/// `base` (the caller's checkout) picks the repository. A scope
+/// that lies outside it names its own instead: a scope in another worktree
+/// diffs that worktree, and blast counts callers there (#321).
+fn checkout(base: &Path, scope: Option<&str>) -> Result<(PathBuf, PathBuf), String> {
+    let top = git::toplevel(base);
+    let Some((path, _)) = scope.map(split_function) else {
+        return top
+            .map(|t| (base.to_path_buf(), t))
+            .map_err(|e| e.to_string());
+    };
+    let full = lexical_normalize(&base.join(path));
+    if let Ok(t) = top {
+        if relative_to(&full, &t).is_some() {
+            return Ok((base.to_path_buf(), t));
+        }
+    }
+    // A scope may name a file or directory the diff removed, so its
+    // repository is found from the nearest directory that still exists.
+    let dir = full.ancestors().find(|a| a.is_dir()).unwrap_or(base);
+    let top = git::toplevel(dir).map_err(|e| format!("scope '{path}': {e}"))?;
+    Ok((top.clone(), top))
+}
+
+// ---------------------------------------------------------------------------
+// Scope
+// ---------------------------------------------------------------------------
+
+/// Split `path:function` into its parts. A trailing `:` names no function.
+fn split_function(scope: &str) -> (&str, Option<&str>) {
+    // A Windows drive colon is part of the path, even on a non-Windows host.
+    let prefix_len = match scope.as_bytes() {
+        [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic() => 2,
+        _ => 0,
+    };
+    match scope[prefix_len..].split_once(':') {
+        Some((path, function)) if !function.is_empty() => {
+            (&scope[..prefix_len + path.len()], Some(function))
+        }
+        _ => (scope, None),
+    }
+}
+
+/// A `--scope` value: a file or directory, optionally `file:function`.
+#[derive(Debug)]
+struct ScopeSpec {
+    /// The path part as the caller wrote it.
+    raw: String,
+    /// The path from the top of the repository, when it lies inside one.
+    from_top: Option<PathBuf>,
+    /// The caller's relative path with `.` parts dropped, matched as a
+    /// trailing part of a changed path (`main.rs` for `src/main.rs`).
+    suffix: Option<PathBuf>,
+    /// The path exists on disk, so a scope with no changes is not a typo.
+    exists: bool,
+    /// The caller named a directory with a trailing `/`.
+    is_dir: bool,
+    /// The path is a directory on disk.
+    is_dir_on_disk: bool,
+    function: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Selection {
+    File(usize),
+    Files(Vec<usize>),
+    Nothing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    /// The scope is this file (or its path before a rename).
+    Exact,
+    /// The file lies under the scope directory.
+    Under,
+    /// The scope is a trailing part of the file's path.
+    Suffix,
+}
+
+impl ScopeSpec {
+    /// `base` is where a relative scope starts: the caller's `root`, or the
+    /// cwd. `toplevel` is the repository top, absent for patch and
+    /// file-to-file diffs.
+    fn new(scope: &str, base: &Path, toplevel: Option<&Path>) -> Self {
+        let (path, function) = split_function(scope);
+        let given = Path::new(path);
+        let absolute = lexical_normalize(&base.join(given));
+        let from_top = match toplevel {
+            Some(top) => relative_to(&absolute, top),
+            None if given.is_relative() => Some(lexical_normalize(given)),
+            None => None,
+        };
+        let suffix = given
+            .is_relative()
+            .then(|| lexical_normalize(given))
+            .filter(|p| !p.as_os_str().is_empty());
+        Self {
+            raw: path.to_string(),
+            from_top,
+            suffix,
+            exists: absolute.exists(),
+            is_dir: path.ends_with('/'),
+            is_dir_on_disk: absolute.is_dir(),
+            function: function.map(str::to_string),
+        }
+    }
+
+    /// The refusal of `dir:function`: a function is looked up in one file.
+    fn function_needs_a_file(&self, function: &str) -> String {
+        format!(
+            "'{}' is a directory; `{function}` needs a file scope such as path/to/file.rs:{function}",
+            self.raw
+        )
+    }
+
+    fn hit(&self, overlay: &FileOverlay) -> Option<Hit> {
+        let paths = || std::iter::once(&overlay.path).chain(overlay.old_path.as_ref());
+        if let Some(top) = &self.from_top {
+            if top.as_os_str().is_empty() {
+                return Some(Hit::Under);
+            }
+            if !self.is_dir && paths().any(|p| p == top) {
+                return Some(Hit::Exact);
+            }
+            if paths().any(|p| p.starts_with(top)) {
+                return Some(Hit::Under);
+            }
+        }
+        match &self.suffix {
+            Some(s) if !self.is_dir && paths().any(|p| p.ends_with(s)) => Some(Hit::Suffix),
+            _ => None,
+        }
+    }
+
+    /// Pick the files this scope names. An exact path wins over a directory,
+    /// and both win over a trailing-name match, which must be unique.
+    fn select<'a>(
+        &self,
+        overlays: impl Iterator<Item = &'a FileOverlay>,
+    ) -> Result<Selection, String> {
+        let hits: Vec<(usize, Hit, &FileOverlay)> = overlays
+            .enumerate()
+            .filter_map(|(i, o)| self.hit(o).map(|h| (i, h, o)))
+            .collect();
+        let of = |kind: Hit| hits.iter().filter(move |(_, h, _)| *h == kind);
+        if let Some((i, _, _)) = of(Hit::Exact).next() {
+            return Ok(Selection::File(*i));
+        }
+        let under: Vec<usize> = of(Hit::Under).map(|(i, _, _)| *i).collect();
+        if !under.is_empty() {
+            return Ok(Selection::Files(under));
+        }
+        let suffix: Vec<&(usize, Hit, &FileOverlay)> = of(Hit::Suffix).collect();
+        match suffix.as_slice() {
+            [(i, _, _)] => return Ok(Selection::File(*i)),
+            [] => {}
+            many => {
+                let names: Vec<String> = many
+                    .iter()
+                    .map(|(_, _, o)| o.path.display().to_string())
+                    .collect();
+                return Err(format!(
+                    "'{}' matches {} changed files: {}. Give the path from the repository root.",
+                    self.raw,
+                    names.len(),
+                    names.join(", ")
+                ));
+            }
+        }
+        // With no repository top, an absolute scope matches no path, so its
+        // existing on disk says nothing about the diff.
+        if self.from_top.is_none() && self.suffix.is_none() {
+            return Err(format!(
+                "'{}' is an absolute path, and a patch or file-pair diff has no repository \
+                 to place it in. Give the path as the diff names it.",
+                self.raw
+            ));
+        }
+        if self.exists || self.is_dir {
+            return Ok(Selection::Nothing);
+        }
+        Err(format!("'{}' not found in diff", self.raw))
+    }
+}
+
+/// Drop `.` parts and resolve `..` against the part before it, without
+/// touching the filesystem (a removed directory no longer exists).
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// `path` relative to `top`, comparing through symlinks: on macOS `/tmp` is
+/// `/private/tmp`, and git prints the resolved form. The deepest part of
+/// `path` that exists is resolved; the rest (a removed directory) is kept.
+fn relative_to(path: &Path, top: &Path) -> Option<PathBuf> {
+    let top = std::fs::canonicalize(top).unwrap_or_else(|_| top.to_path_buf());
+    let mut existing = path;
+    let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
+    let resolved = loop {
+        if let Ok(p) = std::fs::canonicalize(existing) {
+            break p;
+        }
+        missing.push(existing.file_name()?);
+        existing = existing.parent()?;
+    };
+    let full = missing.iter().rev().fold(resolved, |p, m| p.join(m));
+    full.strip_prefix(&top).ok().map(Path::to_path_buf)
 }
 
 // ---------------------------------------------------------------------------
 // Helper functions
 // ---------------------------------------------------------------------------
 
-/// Resolve a directory scope to a path relative to its repository root.
-fn directory_scope_path(scope: &str, repo: Option<&Path>) -> Option<(PathBuf, bool)> {
-    let scope_path = Path::new(scope);
-    if scope.contains(':') && !scope_path.is_absolute() {
-        return None;
-    }
-
-    let root = if let Some(repo) = repo {
-        std::fs::canonicalize(repo).ok()?
-    } else {
-        let cwd = std::env::current_dir().ok()?;
-        let git_root = Command::new("git")
-            .current_dir(&cwd)
-            .args(["rev-parse", "--show-toplevel"])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| {
-                let root = String::from_utf8_lossy(&output.stdout);
-                std::fs::canonicalize(root.trim()).ok()
-            });
-        git_root.unwrap_or(cwd)
-    };
-
-    let absolute_scope = if scope_path.is_absolute() {
-        scope_path.to_path_buf()
-    } else {
-        root.join(scope_path)
-    };
-
-    match std::fs::canonicalize(&absolute_scope) {
-        Ok(absolute_scope) => {
-            if !absolute_scope.is_dir() {
-                return None;
-            }
-            let relative_scope = absolute_scope.strip_prefix(&root).ok()?.to_path_buf();
-            Some((relative_scope, true))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let absolute_scope = normalize_absolute_scope(&absolute_scope)?;
-            let mut ancestor = absolute_scope.as_path();
-            let canonical_ancestor = loop {
-                match std::fs::canonicalize(ancestor) {
-                    Ok(path) => break path,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        ancestor = ancestor.parent()?;
-                    }
-                    Err(_) => return None,
-                }
-            };
-            if !canonical_ancestor.is_dir() {
-                return None;
-            }
-
-            let missing = absolute_scope.strip_prefix(ancestor).ok()?;
-            let mut resolved_scope = canonical_ancestor;
-            resolved_scope.push(missing);
-            let relative_scope = normalize_absolute_scope(&resolved_scope)?
-                .strip_prefix(&root)
-                .ok()?
-                .to_path_buf();
-            Some((relative_scope, false))
-        }
-        Err(_) => None,
-    }
-}
-
-fn normalize_absolute_scope(path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() {
-        return None;
-    }
-
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(_) | Component::RootDir => {
-                normalized.push(component.as_os_str());
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if normalized.file_name().is_some() {
-                    normalized.pop();
-                } else {
-                    return None;
-                }
-            }
-            Component::Normal(part) => normalized.push(part),
-        }
-    }
-    Some(normalized)
-}
-
-fn file_diffs_have_descendant_paths(file_diffs: &[FileDiff], directory: &Path) -> bool {
-    file_diffs.iter().any(|file_diff| {
-        is_path_descendant(&file_diff.path, directory)
-            || file_diff
-                .old_path
-                .as_deref()
-                .is_some_and(|old_path| is_path_descendant(old_path, directory))
-    })
-}
-
-fn is_path_descendant(path: &Path, directory: &Path) -> bool {
-    path != directory && path.starts_with(directory)
-}
-
-fn overlay_matches_directory_scope(
-    overlay: &FileOverlay,
-    file_diffs: &[FileDiff],
-    directory: &Path,
-) -> bool {
-    overlay.path.starts_with(directory)
-        || file_diffs.iter().any(|file_diff| {
-            file_diff.path == overlay.path
-                && file_diff
-                    .old_path
-                    .as_deref()
-                    .is_some_and(|old_path| old_path.starts_with(directory))
-        })
-}
-
-/// Extend scoped overlays with a bounded set of possible move counterparts.
 fn extend_move_candidates(
     overlays: &mut Vec<FileOverlay>,
     source: &DiffSource,
-    repo: Option<&Path>,
+    sides: &Sides,
+    repo: &Path,
 ) -> Result<Option<String>, String> {
     const CANDIDATE_LIMIT: usize = 64;
     if !matches!(
@@ -914,9 +965,9 @@ fn extend_move_candidates(
     );
     let raw = run_git_diff_query(
         source,
+        sides,
         repo,
-        None,
-        &["--name-only".into(), "-z".into(), format!("-G{pattern}")],
+        &["--name-only", "-z", &format!("-G{pattern}")],
         &[],
     )?;
     let paths: Vec<_> = raw
@@ -929,13 +980,13 @@ fn extend_move_candidates(
         return Ok(limited());
     }
     if !paths.is_empty() {
-        let raw = run_git_diff_query(source, repo, None, &[], &paths)?;
+        let raw = run_git_diff_query(source, sides, repo, &[], &paths)?;
         let mut files = parse::parse_unified_diff(&raw);
         files.retain(|file| !overlays.iter().any(|overlay| overlay.path == file.path));
         overlays.extend(
             files
                 .par_iter()
-                .map(|file| overlay::compute_overlay(file, source, repo))
+                .map(|file| overlay::compute_overlay(file, sides, repo))
                 .collect::<Vec<_>>(),
         );
     }
@@ -954,225 +1005,343 @@ fn source_label(source: &DiffSource) -> String {
     }
 }
 
-/// Filter overlays to only symbols whose diff lines contain the search term
-/// (case-insensitive substring match). Removes files with no matches.
-fn filter_by_search(overlays: &mut Vec<FileOverlay>, term: &str) {
-    let lower_term = term.to_lowercase();
-
-    overlays.retain_mut(|overlay| {
-        // Keep symbol changes that have matching diff lines.
-        let matching_symbols: HashSet<String> = overlay
-            .attributed_hunks
+/// Keep the changed symbols whose name or diff lines contain the search term
+/// (case-insensitive). Returns whether the file still has one, or has the
+/// term in its lines outside symbols.
+fn keep_search_matches(overlay: &mut FileOverlay, term: &str) -> bool {
+    let term = term.to_lowercase();
+    let has_term = |lines: &[DiffLine]| {
+        lines
             .iter()
-            .filter(|(_, lines)| {
-                lines
-                    .iter()
-                    .any(|l| l.content.to_lowercase().contains(&lower_term))
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
-
-        // Also match on symbol names themselves.
-        let matching_names: HashSet<String> = overlay
-            .symbol_changes
-            .iter()
-            .filter(|c| c.name.to_lowercase().contains(&lower_term))
-            .map(symbol_key)
-            .collect();
-
-        let all_matching: HashSet<String> =
-            matching_symbols.union(&matching_names).cloned().collect();
-
-        if all_matching.is_empty() {
-            return false;
-        }
-
-        overlay
-            .symbol_changes
-            .retain(|c| all_matching.contains(&symbol_key(c)));
-        overlay
-            .attributed_hunks
-            .retain(|(name, _)| all_matching.contains(name));
-
-        true
+            .any(|l| l.content.to_lowercase().contains(&term))
+    };
+    overlay.symbol_changes.retain(|c| {
+        !matches!(c.change, ChangeType::Unchanged)
+            && (c.qualified_name().to_lowercase().contains(&term) || has_term(&c.lines))
     });
+    !overlay.symbol_changes.is_empty() || has_term(&overlay.other_lines)
 }
 
-/// Find callers of signature-changed symbols and return warnings.
-///
-/// The caller search runs over `repo` when provided — searching the process
-/// cwd for a diff anchored elsewhere would count the wrong checkout's callers.
-fn compute_blast(overlays: &[FileOverlay], repo: Option<&Path>) -> Vec<String> {
+/// Find callers of signature-changed symbols under `scope` and return
+/// warnings. `scope` is the caller's root, or the cwd without one.
+fn compute_blast(overlays: &[FileOverlay], scope: &Path, walk: WalkConfig) -> Vec<String> {
     let sig_changed: HashSet<String> = overlays
         .iter()
         .flat_map(|o| o.symbol_changes.iter())
         .filter(|c| matches!(c.change, ChangeType::SignatureChanged))
-        .map(|c| c.name.rsplit("::").next().unwrap_or(&c.name).to_string())
+        .map(|c| c.name.clone())
         .collect();
 
     if sig_changed.is_empty() {
         return Vec::new();
     }
 
-    let scope = match repo {
-        Some(r) => r.to_path_buf(),
-        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-    };
-    let bloom = crate::index::bloom::BloomFilterCache::new();
+    let bloom = tilth_core::index::bloom::BloomFilterCache::new();
 
-    match crate::search::callers::find_callers_batch(&sig_changed, &scope, &bloom, None, usize::MAX)
-    {
-        Ok(matches) => {
+    // Stops at the same bound as a write's blast radius, so a diff stays
+    // fast on a huge tree; the count then says it is a lower bound.
+    let per_file = tilth_core::find_callers_batch(
+        &sig_changed,
+        Walk::new(scope, walk),
+        &bloom,
+        Some(crate::search::blast::BLAST_STOP_AFTER),
+        |sites| {
             let mut counts: std::collections::HashMap<String, usize> =
                 std::collections::HashMap::new();
-            for (target, _) in &matches {
-                *counts.entry(target.clone()).or_default() += 1;
+            for (target, _) in sites {
+                *counts.entry(target).or_default() += 1;
             }
-            let mut warnings: Vec<_> = counts
-                .into_iter()
-                .map(|(name, count)| {
-                    format!(
-                        "blast: `{name}` signature changed — {count} caller{} may need updating",
-                        if count == 1 { "" } else { "s" }
-                    )
-                })
-                .collect();
-            warnings.sort();
-            warnings
+            counts
+        },
+    );
+    let Ok(walked) = per_file else {
+        return Vec::new();
+    };
+    // A file skipped for size may hold callers the counts miss.
+    let held = crate::search::names_phrase(sig_changed.iter().map(String::as_str));
+    let skipped = crate::search::skipped_files_note(&walked.skipped_large, &held, scope);
+    // Sorted by name so the lines come out in the same order every run.
+    let at_least = if walked.reached_bound {
+        "at least "
+    } else {
+        ""
+    };
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for file in walked.per_file {
+        for (target, n) in file {
+            *counts.entry(target).or_default() += n;
         }
-        Err(_) => Vec::new(),
     }
+    // A walk that stopped may never have reached a symbol's callers.
+    if walked.reached_bound {
+        for name in sig_changed {
+            counts.entry(name).or_default();
+        }
+    }
+    counts
+        .into_iter()
+        .map(|(name, count)| {
+            if count == 0 {
+                return format!(
+                    "blast: `{name}` signature changed — callers not counted (the search \
+                     stopped at {} call sites)",
+                    crate::search::blast::BLAST_STOP_AFTER
+                );
+            }
+            format!(
+                "blast: `{name}` signature changed — {at_least}{count} {} may need updating",
+                crate::format::noun(count, "caller", "callers")
+            )
+        })
+        .chain(skipped.map(|sentence| format!("blast: {sentence}")))
+        .collect()
 }
 
 /// Log mode pipeline: run per-commit diffs and format as commit summaries.
 fn diff_log(
     range: &str,
-    repo: Option<&Path>,
-    scope: Option<&str>,
+    repo: &Path,
+    scope: Option<&ScopeSpec>,
     budget: Option<u64>,
-    page: Option<crate::listing::Page>,
-    mcp: bool,
+    page: Option<(crate::listing::Page, bool)>,
 ) -> Result<String, String> {
-    // Get commit list.
-    let mut cmd = Command::new("git");
-    if let Some(dir) = repo {
-        cmd.current_dir(dir);
-    }
-    let output = cmd
-        .args(["log", "--format=%H %at %s%x00%an", range])
-        .output()
-        .map_err(|e| format!("failed to run git log: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("git log failed: {stderr}"));
+    // A directory known before any commit is read is refused once, here,
+    // whether or not the range touched it.
+    if let Some(spec) = scope {
+        if let Some(f) = &spec.function {
+            if spec.is_dir || spec.is_dir_on_disk {
+                return Err(spec.function_needs_a_file(f));
+            }
+        }
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Fields end in NUL so a subject may hold any other character; the
+    // subject comes last because only it may be empty or hold spaces.
+    let stdout = Git::new(repo, "log")
+        .args(&["--format=%H%x00%P%x00%at%x00%an%x00%s"])
+        .revision(range)
+        .run()
+        .map_err(|e| e.to_string())?;
     let mut summaries: Vec<CommitSummary> = Vec::new();
-    let scope_path = scope.and_then(|scope| directory_scope_path(scope, repo));
+    let mut empty = None;
+    let mut move_warnings = std::collections::BTreeSet::new();
 
     for line in stdout.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-
-        // Format: "<hash> <timestamp> <subject>\0<author>"
-        let Some((rest, author)) = line.split_once('\0') else {
-            continue;
-        };
-
-        let mut parts = rest.splitn(3, ' ');
-        let Some(hash) = parts.next() else {
+        let mut fields = line.splitn(5, '\0');
+        let (Some(hash), Some(parents), Some(timestamp), Some(author), Some(message)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
             continue;
         };
-        let timestamp: i64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let message = parts.next().unwrap_or("").to_string();
 
-        // Run diff for this commit.
-        let ref_str = format!("{hash}^..{hash}");
-        let commit_source = DiffSource::GitRef(ref_str);
-        let raw = match run_git_diff_scoped(&commit_source, repo, scope) {
-            Ok(raw) => raw,
-            Err(error) if scope.is_some() && error.ends_with("not found in diff") => continue,
-            Err(error) => return Err(error),
-        };
-        let file_diffs = parse::parse_unified_diff(&raw);
-
-        let mut overlays: Vec<FileOverlay> = file_diffs
-            .iter()
-            .map(|fd| overlay::compute_overlay(fd, &commit_source, repo))
-            .collect();
-        overlay::cross_file_matching(&mut overlays);
-        let directory_scope = scope_path.as_ref().and_then(|(directory, exists)| {
-            if *exists || file_diffs_have_descendant_paths(&file_diffs, directory) {
-                Some(directory.as_path())
-            } else {
-                None
+        // A commit is compared with its first parent; a root commit has
+        // none, so it is compared with the empty tree.
+        let parent = if let Some(p) = parents.split_whitespace().next() {
+            p.to_string()
+        } else {
+            if empty.is_none() {
+                empty = Some(git::empty_tree(repo).map_err(|e| e.to_string())?);
             }
-        });
-        if let Some(directory) = directory_scope {
-            overlays
-                .retain(|overlay| overlay_matches_directory_scope(overlay, &file_diffs, directory));
-        } else if let Some(file_scope) = scope {
-            overlays.retain(|overlay| {
-                let path = overlay.path.to_string_lossy();
-                path == file_scope
-                    || path.ends_with(file_scope)
-                    || file_diffs.iter().any(|fd| {
-                        fd.path == overlay.path
-                            && fd
-                                .old_path
-                                .as_ref()
-                                .is_some_and(|old| old.to_string_lossy().ends_with(file_scope))
-                    })
-            });
+            empty.clone().unwrap_or_default()
+        };
+        let commit_source = DiffSource::GitRef(format!("{parent}..{hash}"));
+        let sides = Sides {
+            old: Side::Rev(parent),
+            new: Side::Rev(hash.to_string()),
+        };
+        let (mut overlays, move_warning, _) =
+            build_scoped_overlays(&commit_source, &sides, repo, scope)?;
+        if let Some(spec) = scope {
+            overlays.retain(|o| spec.hit(o).is_some());
+            // `file:function` keeps the commits that changed the function,
+            // and names only it in them. A directory that is gone from disk
+            // shows only in the commits that touched it.
+            if let Some(f) = &spec.function {
+                if overlays.iter().any(|o| spec.hit(o) == Some(Hit::Under)) {
+                    return Err(spec.function_needs_a_file(f));
+                }
+                for overlay in &mut overlays {
+                    overlay
+                        .symbol_changes
+                        .retain(|c| !matches!(c.change, ChangeType::Unchanged) && c.answers_to(f));
+                }
+                overlays.retain(|o| !o.symbol_changes.is_empty());
+            }
+            if overlays.is_empty() {
+                continue;
+            }
         }
 
+        move_warnings.extend(move_warning);
         summaries.push(CommitSummary {
             hash: hash.to_string(),
-            timestamp,
-            message,
+            timestamp: timestamp.parse().unwrap_or(0),
+            message: message.to_string(),
             author: author.to_string(),
             overlays,
         });
     }
 
-    if scope.is_some() {
-        summaries.retain(|s| !s.overlays.is_empty());
-    }
-
-    if let Some(page) = page {
-        return Ok(crate::listing::finish(
-            &format::format_log_page(&summaries, range, page, mcp),
-            budget,
-        ));
-    }
     if summaries.is_empty() {
         return Ok("No commits found.".to_string());
     }
-    Ok(format::format_log(&summaries, range, budget))
+
+    let mut output = match page {
+        Some((page, mcp)) => crate::listing::finish(
+            &format::format_log_page(&summaries, range, page, mcp),
+            budget,
+        ),
+        None => format::format_log(&summaries, range, budget),
+    };
+    if !move_warnings.is_empty() {
+        let at = output.find('\n').unwrap_or(output.len());
+        let mut notes = String::new();
+        for warning in move_warnings {
+            notes.push_str("\n> ");
+            notes.push_str(&warning);
+        }
+        output.insert_str(at, &format!("{notes}\n"));
+        output = crate::listing::finish(&output, budget);
+    }
+    Ok(output)
+}
+
+/// Diff with an explicit root and traversal policy.
+pub fn diff_configured(
+    source: &DiffSource,
+    base: &Path,
+    scope: Option<&str>,
+    search: Option<&str>,
+    blast: Option<WalkConfig>,
+    expand: usize,
+    budget: Option<u64>,
+) -> Result<String, String> {
+    diff_inner(source, base, scope, search, blast, expand, budget, None)
+}
+/// Compatibility entry point for the fork's Rust API.
+pub fn diff(
+    source: &DiffSource,
+    repo: Option<&Path>,
+    scope: Option<&str>,
+    search: Option<&str>,
+    blast: bool,
+    expand: usize,
+    budget: Option<u64>,
+) -> Result<String, String> {
+    let cwd;
+    let base = if let Some(repo) = repo {
+        repo
+    } else {
+        cwd = crate::config::launch_dir().map_err(|e| e.to_string())?;
+        &cwd
+    };
+    diff_configured(
+        source,
+        base,
+        scope,
+        search,
+        blast.then(WalkConfig::default),
+        expand,
+        budget,
+    )
+}
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
+pub fn diff_paginated(
+    source: &DiffSource,
+    repo: Option<&Path>,
+    scope: Option<&str>,
+    search: Option<&str>,
+    blast: bool,
+    expand: usize,
+    budget: Option<u64>,
+    value: Option<(i64, Option<usize>)>,
+    mcp: bool,
+) -> Result<String, String> {
+    let Some(page) = value.map(crate::listing::Page::from_tuple).transpose()? else {
+        return diff(source, repo, scope, search, blast, expand, budget);
+    };
+    let cwd;
+    let base = if let Some(repo) = repo {
+        repo
+    } else {
+        cwd = crate::config::launch_dir().map_err(|e| e.to_string())?;
+        &cwd
+    };
+    let output = diff_inner(
+        source,
+        base,
+        scope,
+        search,
+        blast.then(WalkConfig::default),
+        expand,
+        None,
+        Some((page, mcp)),
+    )?;
+    Ok(crate::listing::finish(&output, budget))
 }
 
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
-/// Serializes tests that mutate the process-global cwd. Crate-wide on purpose:
-/// two module-local locks cannot protect against each other, and the MCP tool
-/// tests (`mcp::tools::diff`) pin cwd too.
 #[cfg(test)]
-pub(crate) static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: tests read the files they check directly"
+)]
 mod tests {
     use super::*;
     use std::fs;
     use std::path::Path;
+    use std::process::Command;
+
+    /// Every git call that takes a caller's revision ends option parsing
+    /// before it, so a revision that reaches git without passing through
+    /// `resolve_source` still cannot act as an option. `--output=<path>` would
+    /// otherwise make git overwrite that file.
+    #[test]
+    fn git_revision_arguments_cannot_act_as_options() {
+        let repo = setup_test_repo();
+        let outside = tempfile::tempdir().expect("failed to create tempdir");
+        let victim = outside.path().join("victim.txt");
+        let injected = format!("--output={}", victim.display());
+
+        std::fs::write(&victim, "keep me\n").unwrap();
+        let source = DiffSource::GitRef(injected.clone());
+        let sides = resolve_sides(&source, repo.path()).unwrap();
+        let _ = run_git_diff(&source, &sides, repo.path());
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "keep me\n",
+            "git diff"
+        );
+
+        std::fs::write(&victim, "keep me\n").unwrap();
+        let _ = diff_log(&injected, repo.path(), None, None, None);
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "keep me\n",
+            "git log"
+        );
+
+        std::fs::write(&victim, "keep me\n").unwrap();
+        let _ = overlay::git_show(&injected, repo.path());
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "keep me\n",
+            "git show"
+        );
+    }
 
     /// Create a test git repo with an initial commit containing a Rust file.
-    fn setup_test_repo() -> tempfile::TempDir {
+    pub(super) fn setup_test_repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("failed to create tempdir");
         let p = dir.path();
 
@@ -1197,7 +1366,7 @@ mod tests {
     }
 
     /// Run a git command in the given directory.
-    fn git(dir: &Path, args: &[&str]) -> String {
+    pub(super) fn git(dir: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
             .args(args)
             .current_dir(dir)
@@ -1210,8 +1379,7 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
-    /// Run `diff()` from within the test repo directory, serialized via `CWD_LOCK`.
-    /// Passes `repo: None` on purpose — these tests pin the default cwd flow.
+    /// Run `diff_configured()` for the checkout at `dir`.
     fn run_diff_in(
         dir: &Path,
         source: &DiffSource,
@@ -1220,12 +1388,15 @@ mod tests {
         blast: bool,
         budget: Option<u64>,
     ) -> Result<String, String> {
-        let _lock = CWD_LOCK.lock().unwrap();
-        let prev = std::env::current_dir().unwrap();
-        std::env::set_current_dir(dir).unwrap();
-        let result = diff(source, None, scope, search, blast, 0, budget);
-        std::env::set_current_dir(&prev).unwrap();
-        result
+        diff_configured(
+            source,
+            dir,
+            scope,
+            search,
+            blast.then_some(WalkConfig::default()),
+            0,
+            budget,
+        )
     }
 
     // 1. test_empty_diff
@@ -1242,285 +1413,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result, "No changes.");
-    }
-
-    #[test]
-    fn scoped_typescript_detail_uses_both_sides_once() {
-        let dir = setup_test_repo();
-        let path = dir.path().join("src/service.ts");
-        let before = "export class A {\n  run() {\n    return 1;\n  }\n}\nexport class B {\n  run() {\n    return 10;\n  }\n}\n";
-        fs::write(&path, before).unwrap();
-        git(dir.path(), &["add", "-A"]);
-        git(dir.path(), &["commit", "-m", "baseline typescript"]);
-        fs::write(
-            &path,
-            before
-                .replace("return 1;", "const value = 2;\n    return value;")
-                .replace("return 10;", "return 20;"),
-        )
-        .unwrap();
-        git(dir.path(), &["add", "-A"]);
-        git(dir.path(), &["commit", "-m", "change both methods"]);
-        // Range overlays must come from the committed blobs, not this file.
-        fs::write(&path, "export class WrongWorktree {}\n").unwrap();
-        let source = DiffSource::GitRef("HEAD~1..HEAD".to_string());
-        let output = diff(
-            &source,
-            Some(dir.path()),
-            Some("src/service.ts"),
-            None,
-            false,
-            0,
-            None,
-        )
-        .unwrap();
-        assert!(output.contains("+3/−2 lines"), "{output}");
-        assert_eq!(output.matches("const value = 2;").count(), 1, "{output}");
-        assert_eq!(output.matches("return 1;").count(), 1, "{output}");
-        assert_eq!(output.matches("return 20;").count(), 1, "{output}");
-        assert!(
-            output.contains("A::run") && output.contains("B::run"),
-            "{output}"
-        );
-        assert!(!output.contains("WrongWorktree"), "{output}");
-        for _ in 0..5 {
-            assert_eq!(
-                output,
-                diff(
-                    &source,
-                    Some(dir.path()),
-                    Some("./src/service.ts"),
-                    None,
-                    false,
-                    0,
-                    None
-                )
-                .unwrap()
-            );
-        }
-        assert_eq!(
-            output,
-            diff(
-                &source,
-                Some(&dir.path().join("src")),
-                Some(path.to_str().unwrap()),
-                None,
-                false,
-                0,
-                None
-            )
-            .unwrap()
-        );
-        let directory = diff(&source, Some(dir.path()), Some("src"), None, false, 0, None).unwrap();
-        assert!(
-            directory.contains("A::run") && directory.contains("B::run"),
-            "{directory}"
-        );
-        let method = diff(
-            &source,
-            Some(dir.path()),
-            Some("src/service.ts:A::run"),
-            None,
-            false,
-            0,
-            None,
-        )
-        .unwrap();
-        assert!(
-            method.contains("return 1;") && method.contains("const value = 2;"),
-            "{method}"
-        );
-    }
-
-    #[test]
-    fn file_detail_preserves_non_code_added_and_deleted_totals() {
-        let dir = setup_test_repo();
-        fs::write(dir.path().join("notes.txt"), "one\ntwo\n").unwrap();
-        git(dir.path(), &["add", "notes.txt"]);
-        let added = diff(
-            &DiffSource::GitStaged,
-            Some(dir.path()),
-            Some("notes.txt"),
-            None,
-            false,
-            0,
-            None,
-        )
-        .unwrap();
-        assert!(
-            added.contains("+2/−0 lines") && added.contains("one"),
-            "{added}"
-        );
-        git(dir.path(), &["commit", "-m", "notes"]);
-        fs::write(dir.path().join("notes.txt"), "one\nthree\n").unwrap();
-        let modified = diff(
-            &DiffSource::GitUncommitted,
-            Some(dir.path()),
-            Some("notes.txt"),
-            None,
-            false,
-            0,
-            None,
-        )
-        .unwrap();
-        assert!(
-            modified.contains("+1/−1 lines") && modified.contains("two"),
-            "{modified}"
-        );
-        fs::remove_file(dir.path().join("notes.txt")).unwrap();
-        let deleted = diff(
-            &DiffSource::GitUncommitted,
-            Some(dir.path()),
-            Some("notes.txt"),
-            None,
-            false,
-            0,
-            None,
-        )
-        .unwrap();
-        assert!(
-            deleted.contains("+0/−2 lines") && deleted.contains("two"),
-            "{deleted}"
-        );
-    }
-
-    #[test]
-    fn git_scope_is_literal_and_limits_the_patch() {
-        let dir = setup_test_repo();
-        fs::write(dir.path().join("src/[literal].rs"), "fn target() { 1 }\n").unwrap();
-        git(dir.path(), &["add", "-A"]);
-        git(dir.path(), &["commit", "-m", "literal path"]);
-        fs::write(dir.path().join("src/[literal].rs"), "fn target() { 2 }\n").unwrap();
-        fs::write(dir.path().join("src/main.rs"), "fn unrelated() {}\n").unwrap();
-        let raw = run_git_diff_scoped(
-            &DiffSource::GitUncommitted,
-            Some(dir.path()),
-            Some("src/[literal].rs:target"),
-        )
-        .unwrap();
-        assert!(raw.contains("[literal].rs"));
-        assert!(!raw.contains("main.rs") && !raw.contains("unrelated"));
-    }
-
-    #[test]
-    fn scoped_move_detection_finds_external_file_without_leaking_its_output() {
-        let dir = setup_test_repo();
-        fs::write(
-            dir.path().join("src/old.rs"),
-            "pub fn moved() { println!(\"moved\"); }\n",
-        )
-        .unwrap();
-        git(dir.path(), &["add", "-A"]);
-        git(dir.path(), &["commit", "-m", "source"]);
-        fs::write(dir.path().join("src/old.rs"), "// moved elsewhere\n").unwrap();
-        fs::create_dir(dir.path().join("destination")).unwrap();
-        fs::write(
-            dir.path().join("destination/new.rs"),
-            "pub fn moved() { println!(\"moved\"); }\n",
-        )
-        .unwrap();
-        git(dir.path(), &["add", "-A"]);
-        let output = diff(
-            &DiffSource::GitStaged,
-            Some(dir.path()),
-            Some("destination"),
-            None,
-            false,
-            0,
-            None,
-        )
-        .unwrap();
-        assert!(
-            output.contains("moved") && output.contains("from src/old.rs"),
-            "{output}"
-        );
-        assert!(!output.contains("## src/old.rs"), "{output}");
-    }
-
-    #[test]
-    fn scoped_move_candidate_limit_is_explicit() {
-        let dir = setup_test_repo();
-        fs::create_dir(dir.path().join("destination")).unwrap();
-        fs::write(
-            dir.path().join("destination/new.rs"),
-            "pub fn common() { 1 }\n",
-        )
-        .unwrap();
-        for i in 0..65 {
-            fs::write(dir.path().join(format!("candidate{i}.txt")), "common\n").unwrap();
-        }
-        git(dir.path(), &["add", "-A"]);
-        let output = diff(
-            &DiffSource::GitStaged,
-            Some(dir.path()),
-            Some("destination/new.rs"),
-            None,
-            false,
-            0,
-            None,
-        )
-        .unwrap();
-        assert!(
-            output.contains("cross-scope move detection skipped"),
-            "{output}"
-        );
-        assert!(!output.contains("candidate0.txt"), "{output}");
-    }
-
-    #[test]
-    fn cross_scope_move_can_change_parent_but_requires_the_same_structure() {
-        let dir = setup_test_repo();
-        let old = dir.path().join("src/old.ts");
-        fs::write(
-            &old,
-            "class Old {\n  run() { return 1; }\n}\nfunction unrelated() { return 10; }\n",
-        )
-        .unwrap();
-        git(dir.path(), &["add", "-A"]);
-        git(dir.path(), &["commit", "-m", "old parent"]);
-        fs::write(&old, "// definitions removed\n").unwrap();
-        fs::create_dir(dir.path().join("destination")).unwrap();
-        fs::write(
-            dir.path().join("destination/new.ts"),
-            "class New {\n  run() { return 1; }\n}\nfunction unrelated() { return 99; }\n",
-        )
-        .unwrap();
-        git(dir.path(), &["add", "-A"]);
-        let source = DiffSource::GitStaged;
-        let mut overlays = parse::parse_unified_diff(
-            &run_git_diff_scoped(&source, Some(dir.path()), Some("destination")).unwrap(),
-        )
-        .iter()
-        .map(|file| overlay::compute_overlay(file, &source, Some(dir.path())))
-        .collect::<Vec<_>>();
-        assert!(
-            extend_move_candidates(&mut overlays, &source, Some(dir.path()))
-                .unwrap()
-                .is_none()
-        );
-        overlay::cross_file_matching(&mut overlays);
-        let new = overlays
-            .iter()
-            .find(|o| o.path == Path::new("destination/new.ts"))
-            .unwrap();
-        let method = new
-            .symbol_changes
-            .iter()
-            .find(|change| change.name == "New::run")
-            .unwrap();
-        assert!(
-            matches!(method.change, ChangeType::Moved { .. }),
-            "{method:?}"
-        );
-        let unrelated = new
-            .symbol_changes
-            .iter()
-            .find(|change| change.name == "unrelated")
-            .unwrap();
-        assert!(
-            matches!(unrelated.change, ChangeType::Added),
-            "{unrelated:?}"
-        );
     }
 
     // 2. test_overview_modified
@@ -1620,6 +1512,54 @@ mod tests {
         );
     }
 
+    /// The blast line of a diff that changes `hello`'s signature, in a repo
+    /// where `files` more files call `hello` three times each (and `main`
+    /// calls it once).
+    fn hello_blast_line(files: usize) -> String {
+        let dir = setup_test_repo();
+        let calls = "fn caller() {\n    hello();\n    hello();\n    hello();\n}\n";
+        for i in 0..files {
+            fs::write(dir.path().join(format!("src/c{i:02}.rs")), calls).unwrap();
+        }
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "-m", "callers"]);
+        let main_rs = dir.path().join("src/main.rs");
+        let content = fs::read_to_string(&main_rs).unwrap();
+        fs::write(
+            &main_rs,
+            content.replace("fn hello() {", "fn hello(n: u8) {"),
+        )
+        .unwrap();
+
+        let out = diff_configured(
+            &DiffSource::GitUncommitted,
+            dir.path(),
+            None,
+            None,
+            Some(WalkConfig::default()),
+            0,
+            None,
+        )
+        .unwrap();
+        out.lines()
+            .find(|l| l.contains("blast: `hello`"))
+            .unwrap_or_else(|| panic!("no blast line in:\n{out}"))
+            .to_string()
+    }
+
+    #[test]
+    fn diff_blast_under_the_bound_gives_the_exact_count() {
+        let line = hello_blast_line(4);
+        assert!(line.ends_with("— 13 callers may need updating"), "{line}");
+    }
+
+    #[test]
+    fn diff_blast_that_hits_the_bound_says_at_least() {
+        // 40 × 3 + 1 = 121 calls, past the bound the walk stops at.
+        let line = hello_blast_line(40);
+        assert!(line.contains("— at least "), "{line}");
+    }
+
     // 6. test_file_detail_scope
     #[test]
     fn test_file_detail_scope() {
@@ -1646,7 +1586,7 @@ mod tests {
             "expected file detail header in:\n{result}"
         );
         assert!(
-            result.contains("symbols touched"),
+            result.contains("1 symbol touched"),
             "expected symbols touched in:\n{result}"
         );
     }
@@ -1845,22 +1785,6 @@ mod tests {
 
     // 14. test_file_scope_not_found
     #[test]
-    fn scoped_git_paths_only_selects_the_requested_file() {
-        let dir = setup_test_repo();
-        fs::write(
-            dir.path().join("src/main.rs"),
-            "fn main() { println!(\"changed\"); }\n",
-        )
-        .unwrap();
-        fs::write(dir.path().join("src/other.rs"), "fn other() {}\n").unwrap();
-        git(dir.path(), &["add", "src/main.rs", "src/other.rs"]);
-
-        let paths =
-            scoped_git_paths(&DiffSource::GitStaged, Some(dir.path()), "src/main.rs").unwrap();
-        assert_eq!(paths, vec![PathBuf::from("src/main.rs")]);
-    }
-
-    #[test]
     fn test_file_scope_not_found() {
         let dir = setup_test_repo();
         let main_rs = dir.path().join("src/main.rs");
@@ -1905,7 +1829,7 @@ diff --git a/src/main.rs b/src/main.rs
 
         let result = run_diff_in(
             dir.path(),
-            &DiffSource::Patch(patch.clone()),
+            &DiffSource::Patch(patch),
             None,
             None,
             false,
@@ -1916,6 +1840,73 @@ diff --git a/src/main.rs b/src/main.rs
             result.contains("main.rs"),
             "expected main.rs in patch result:\n{result}"
         );
+    }
+
+    #[test]
+    fn a_patch_without_git_headers_is_read() {
+        // `diff -u o.rs n.rs` writes no `diff --git` line (#324).
+        let dir = tempfile::tempdir().unwrap();
+        let patch = dir.path().join("u.patch");
+        let content = "\
+--- o.rs\t2026-11-11 21:48:12
++++ n.rs\t2026-11-11 21:48:12
+@@ -1,3 +1,3 @@
+ fn a() {
+-    1;
++    2;
+ }
+";
+        fs::write(&patch, content).unwrap();
+        let result = diff_configured(
+            &DiffSource::Patch(patch),
+            dir.path(),
+            None,
+            None,
+            None,
+            0,
+            None,
+        )
+        .unwrap();
+        assert!(
+            result.contains("n.rs") && !result.contains("No changes"),
+            "expected the change to n.rs:\n{result}"
+        );
+    }
+
+    #[test]
+    fn a_patch_that_names_no_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let patch = dir.path().join("notes.txt");
+        fs::write(&patch, "these are notes, not a patch\n").unwrap();
+        let err = diff_configured(
+            &DiffSource::Patch(patch),
+            dir.path(),
+            None,
+            None,
+            None,
+            0,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("names no file"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_patch_has_no_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let patch = dir.path().join("empty.patch");
+        fs::write(&patch, "").unwrap();
+        let result = diff_configured(
+            &DiffSource::Patch(patch),
+            dir.path(),
+            None,
+            None,
+            None,
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(result, "No changes.");
     }
 
     // 16. test_file_to_file
@@ -1941,6 +1932,162 @@ diff --git a/src/main.rs b/src/main.rs
             !result.contains("No changes"),
             "expected changes between files:\n{result}"
         );
+    }
+
+    /// `git diff --no-index` exits 1 for a file it cannot access, as it does
+    /// for files that differ, so a missing side read as "No changes." (#358).
+    /// It fails the way a read of it fails, resolved against the checkout.
+    #[test]
+    fn a_missing_side_of_a_file_pair_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+        fs::write(dir.path().join("b.rs"), "fn b() {}\n").unwrap();
+        let pair_error = |a: &str, b: &str| {
+            let source = DiffSource::Files(PathBuf::from(a), PathBuf::from(b));
+            diff_configured(&source, dir.path(), None, None, None, 0, None).unwrap_err()
+        };
+        let missing = |name: &str, suggestion: &str| {
+            format!(
+                "not found: {} — did you mean: {suggestion}",
+                dir.path().join(name).display()
+            )
+        };
+
+        assert_eq!(pair_error("a.rx", "b.rs"), missing("a.rx", "a.rs"));
+        assert_eq!(pair_error("a.rs", "b.rx"), missing("b.rx", "b.rs"));
+        assert_eq!(pair_error("a.rx", "b.rx"), missing("a.rx", "a.rs"));
+    }
+
+    /// A side that exists but cannot be opened names itself too, in the
+    /// words a read of it uses, before git reports it in its own.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_side_of_a_file_pair_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.rs"), dir.path().join("b.rs"));
+        fs::write(&a, "fn a() {}\n").unwrap();
+        fs::write(&b, "fn b() {}\n").unwrap();
+        fs::set_permissions(&b, fs::Permissions::from_mode(0o000)).unwrap();
+        if OpenFile::open(&b).is_ok() {
+            eprintln!("skipped: permissions do not bind this user, so no file can be locked");
+            return;
+        }
+        let err = diff_configured(
+            &DiffSource::Files(a, b.clone()),
+            dir.path(),
+            None,
+            None,
+            None,
+            0,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, format!("{} [permission denied]", b.display()));
+    }
+
+    /// A pair of directories reads each file from the side it lies in, so
+    /// a changed, added, deleted or nested file shows its symbols (#364).
+    /// So does a file paired with a directory, which git compares with the
+    /// file of the same name in it. Git prints relative and absolute roots
+    /// differently, and both are read.
+    #[test]
+    fn a_pair_of_directories_reads_each_file_from_its_side() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, content) in [
+            ("d1/x.rs", "fn a() {\n    1\n}\n"),
+            ("d2/x.rs", "fn a() {\n    2\n}\n"),
+            ("d1/gone.rs", "fn gone() {}\n"),
+            ("d2/fresh.rs", "fn fresh() {}\n"),
+            ("d1/sub/s.rs", "fn s() { 1 }\n"),
+            ("d2/sub/s.rs", "fn s() { 2 }\n"),
+        ] {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        let pair = |a: PathBuf, b: PathBuf| {
+            diff_configured(
+                &DiffSource::Files(a, b),
+                dir.path(),
+                None,
+                None,
+                None,
+                0,
+                None,
+            )
+            .unwrap()
+        };
+
+        for root in [Path::new(""), dir.path()] {
+            let out = pair(root.join("d1"), root.join("d2"));
+            assert!(out.contains("4 files, 2 modified, 1 added"), "{out}");
+            for line in [
+                "x.rs (1 symbol)\n  [~]      a ",
+                "s.rs (1 symbol)\n  [~]      s ",
+                "fresh.rs (1 symbol)\n  [+]      fresh ",
+                "gone.rs (1 symbol)\n  [-]      gone ",
+            ] {
+                assert!(out.contains(line), "{line:?} in:\n{out}");
+            }
+        }
+        for (a, b) in [("d1/x.rs", "d2"), ("d1", "d2/x.rs")] {
+            let out = pair(PathBuf::from(a), PathBuf::from(b));
+            assert!(
+                out.contains("x.rs (1 symbol)\n  [~]      a "),
+                "{a} vs {b}:\n{out}"
+            );
+        }
+    }
+
+    /// A side that cannot be read leaves its file without symbols, and the
+    /// file says why rather than claim it has none.
+    #[test]
+    fn a_file_whose_side_cannot_be_read_says_why_it_has_no_symbols() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.rs"), "fn a() {\n    1\n}\n").unwrap();
+        // Text git diffs, but not UTF-8, which the structural diff reads strictly.
+        fs::write(dir.path().join("b.rs"), b"fn a() {\n    2 // \xe9\n}\n").unwrap();
+        let source = DiffSource::Files(PathBuf::from("a.rs"), PathBuf::from("b.rs"));
+        let run = |scope| diff_configured(&source, dir.path(), scope, None, None, 0, None).unwrap();
+        let why = "symbols unavailable: cannot read b.rs: stream did not contain valid UTF-8";
+
+        let overview = run(None);
+        assert!(
+            overview.contains(&format!("## b.rs ({why})\n")),
+            "{overview}"
+        );
+        let file = run(Some("b.rs"));
+        assert!(
+            file.starts_with(&format!("# Diff: b.rs — {why}, +1/−1 lines\n")),
+            "{file}"
+        );
+        let function = run(Some("b.rs:a"));
+        assert!(function.contains(why), "{function}");
+    }
+
+    /// A count of one takes the singular noun in the overview (#294).
+    #[test]
+    fn overview_counts_of_one_are_singular() {
+        let dir = tempfile::tempdir().unwrap();
+        let pair = |a: &str, b: &str| {
+            let (file_a, file_b) = (dir.path().join("a.rs"), dir.path().join("b.rs"));
+            fs::write(&file_a, a).unwrap();
+            fs::write(&file_b, b).unwrap();
+            let source = DiffSource::Files(file_a, file_b);
+            diff_configured(&source, dir.path(), None, None, None, 0, None).unwrap()
+        };
+
+        let added = pair("fn a() {}\n", "fn a() {}\nfn b() {}\n");
+        assert!(added.contains("b.rs (1 symbol)\n"), "{added}");
+        assert!(added.contains("(new, 1 line)"), "{added}");
+
+        let edited = pair("fn a() { 1 }\n", "fn a() { 2 }\n");
+        assert!(edited.contains("(body, 1→1 line)"), "{edited}");
+
+        let deleted = pair("fn a() {}\nfn b() {}\n", "fn a() {}\n");
+        assert!(deleted.contains("(deleted, 1 line)"), "{deleted}");
     }
 
     // 17. test_log_mode
@@ -2109,7 +2256,8 @@ diff --git a/src/main.rs b/src/main.rs
         let dir = setup_test_repo();
         git(dir.path(), &["config", "diff.suppressBlankEmpty", "true"]);
         stage_goodbye_change(dir.path());
-        let raw = run_git_diff_scoped(&DiffSource::GitStaged, Some(dir.path()), None).unwrap();
+        let sides = resolve_sides(&DiffSource::GitStaged, dir.path()).unwrap();
+        let raw = run_git_diff(&DiffSource::GitStaged, &sides, dir.path()).unwrap();
         assert!(
             raw.lines().any(|l| l == " "),
             "blank context line must survive as a single space:\n{raw}"
@@ -2123,8 +2271,9 @@ diff --git a/src/main.rs b/src/main.rs
         let dir = setup_test_repo();
         git(dir.path(), &["config", "diff.relative", "true"]);
         stage_goodbye_change(dir.path());
-        let raw = run_git_diff_scoped(&DiffSource::GitStaged, Some(&dir.path().join("src")), None)
-            .unwrap();
+        let src = dir.path().join("src");
+        let sides = resolve_sides(&DiffSource::GitStaged, &src).unwrap();
+        let raw = run_git_diff(&DiffSource::GitStaged, &sides, &src).unwrap();
         assert!(
             raw.contains("diff --git a/src/main.rs b/src/main.rs"),
             "paths must stay repo-relative when git runs in a subdirectory:\n{raw}"
@@ -2149,23 +2298,994 @@ diff --git a/src/main.rs b/src/main.rs
             "error must carry git's own message: {err}"
         );
     }
-}
-// test
 
-#[cfg(test)]
-mod directory_scope_path_tests {
-    use super::directory_scope_path;
-    use std::path::PathBuf;
+    // ── scopes, attribution, signatures and ranges ───────────────────────────
+
+    /// A repo whose first commit holds `files`. The repo has no other files.
+    fn repo_with(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("failed to create tempdir");
+        let p = dir.path();
+        git(p, &["init", "-q"]);
+        write_files(p, files);
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "base"]);
+        dir
+    }
+
+    fn write_files(root: &Path, files: &[(&str, &str)]) {
+        for (path, content) in files {
+            let full = root.join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, content).unwrap();
+        }
+    }
+
+    fn commit_all(root: &Path, message: &str) {
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", message]);
+    }
 
     #[test]
-    fn absolute_directory_scope_resolves_to_repo_relative_path() {
-        let repo = tempfile::tempdir().unwrap();
-        let absolute_scope = repo.path().join("src/nested");
-        std::fs::create_dir_all(&absolute_scope).unwrap();
+    fn diff_scope_preserves_windows_drive_prefix() {
+        for (scope, expected) in [
+            (r"C:\a\b.rs", (r"C:\a\b.rs", None)),
+            (r"C:\a\b.rs:run", (r"C:\a\b.rs", Some("run"))),
+            ("c:/a/b.rs", ("c:/a/b.rs", None)),
+            ("c:/a/b.rs:run", ("c:/a/b.rs", Some("run"))),
+            ("src/a.rs:run", ("src/a.rs", Some("run"))),
+            ("src/a.rs:Type::run", ("src/a.rs", Some("Type::run"))),
+            ("src/a.rs:", ("src/a.rs:", None)),
+        ] {
+            assert_eq!(split_function(scope), expected, "scope: {scope}");
+        }
+    }
 
-        assert_eq!(
-            directory_scope_path(absolute_scope.to_str().unwrap(), Some(repo.path())),
-            Some((PathBuf::from("src/nested"), true))
+    fn diff_at(root: &Path, source: &DiffSource, scope: Option<&str>) -> Result<String, String> {
+        diff_configured(source, root, scope, None, None, 0, None)
+    }
+
+    fn last_commit() -> DiffSource {
+        DiffSource::GitRef("HEAD~1..HEAD".to_string())
+    }
+
+    /// Three changed files, two of them under `src`, one in a sibling
+    /// directory whose name starts with `src`.
+    fn repo_with_changes_in_src() -> tempfile::TempDir {
+        let dir = repo_with(&[
+            ("src/first.rs", "fn first() {\n    1\n}\n"),
+            ("src/nested/second.rs", "fn second() {\n    2\n}\n"),
+            ("src_other/excluded.rs", "fn excluded() {\n    3\n}\n"),
+        ]);
+        write_files(
+            dir.path(),
+            &[
+                ("src/first.rs", "fn first() {\n    10\n}\n"),
+                ("src/nested/second.rs", "fn second() {\n    20\n}\n"),
+                ("src_other/excluded.rs", "fn excluded() {\n    30\n}\n"),
+            ],
         );
+        dir
+    }
+
+    #[test]
+    fn directory_scope_lists_the_changed_files_under_it() {
+        let dir = repo_with_changes_in_src();
+        let absolute = dir.path().join("src");
+        for scope in ["src", "src/", "./src", absolute.to_str().unwrap()] {
+            let out = diff_at(dir.path(), &DiffSource::GitUncommitted, Some(scope))
+                .unwrap_or_else(|e| panic!("scope {scope}: {e}"));
+            assert!(
+                out.contains("src/first.rs") && out.contains("src/nested/second.rs"),
+                "scope {scope} must list both files under src:\n{out}"
+            );
+            assert!(
+                !out.contains("src_other"),
+                "scope {scope} must leave out the sibling src_other:\n{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn directory_scope_resolves_against_a_base_below_the_repository_top() {
+        let dir = repo_with_changes_in_src();
+        let out = diff_configured(
+            &DiffSource::GitUncommitted,
+            &dir.path().join("src"),
+            Some("nested"),
+            None,
+            None,
+            0,
+            None,
+        )
+        .unwrap();
+        assert!(
+            out.contains("src/nested/second.rs") && !out.contains("src/first.rs"),
+            "`nested` from inside src means src/nested:\n{out}"
+        );
+        assert!(
+            out.contains("[~]") && out.contains("second"),
+            "the file read from a subdirectory must still be outlined:\n{out}"
+        );
+    }
+
+    #[test]
+    fn scope_follows_renamed_and_removed_files() {
+        let dir = repo_with(&[
+            ("old/a.rs", "fn moved() {\n    4\n}\n"),
+            ("gone/a.rs", "fn gone() {\n    5\n}\n"),
+        ]);
+        git(dir.path(), &["mv", "old", "new"]);
+        git(dir.path(), &["rm", "-q", "-r", "gone"]);
+        commit_all(dir.path(), "move from old");
+
+        let out = diff_at(dir.path(), &last_commit(), Some("old")).unwrap();
+        assert!(out.contains("new/a.rs"), "rename source dir:\n{out}");
+        let out = diff_at(dir.path(), &last_commit(), Some("gone/")).unwrap();
+        assert!(out.contains("gone/a.rs"), "removed dir:\n{out}");
+        assert!(
+            out.contains("[-]"),
+            "removed dir shows the deletion:\n{out}"
+        );
+
+        let log = diff_at(
+            dir.path(),
+            &DiffSource::Log("HEAD~1..HEAD".into()),
+            Some("old"),
+        )
+        .unwrap();
+        assert!(
+            log.contains("move from old"),
+            "log with a dir scope:\n{log}"
+        );
+    }
+
+    #[test]
+    fn scope_on_an_unchanged_directory_says_no_changes() {
+        let dir = repo_with_changes_in_src();
+        fs::create_dir_all(dir.path().join("docs")).unwrap();
+        let out = diff_at(dir.path(), &DiffSource::GitUncommitted, Some("docs")).unwrap();
+        assert!(out.contains("No changes"), "{out}");
+        let err = diff_at(dir.path(), &DiffSource::GitUncommitted, Some("nowhere")).unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+    }
+
+    /// An absolute scope names its own checkout. A scope in another worktree
+    /// used to be matched against the launch checkout's changes, found none
+    /// there and answered "No changes" for a folder full of edits (#321).
+    #[test]
+    fn absolute_scope_in_another_checkout_diffs_that_checkout() {
+        let launch = repo_with(&[("here.rs", "fn here() {\n    1\n}\n")]);
+        write_files(launch.path(), &[("here.rs", "fn here() {\n    2\n}\n")]);
+        let other = repo_with(&[
+            ("prompts/base.rs", "fn hello() {\n    1;\n}\n"),
+            ("src/c.rs", "fn caller() {\n    hello();\n}\n"),
+        ]);
+        write_files(
+            other.path(),
+            &[("prompts/base.rs", "fn hello(n: u8) {\n    1;\n}\n")],
+        );
+        let dir = other.path().join("prompts");
+        let dir = dir.to_str().unwrap();
+        let file = format!("{dir}/base.rs");
+
+        let without_root = run_diff_in(
+            launch.path(),
+            &DiffSource::GitUncommitted,
+            Some(dir),
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        let with_root = diff_at(launch.path(), &DiffSource::GitUncommitted, Some(dir)).unwrap();
+        let file_detail = diff_at(launch.path(), &DiffSource::GitUncommitted, Some(&file)).unwrap();
+        for out in [&without_root, &with_root, &file_detail] {
+            assert!(
+                out.contains("prompts/base.rs") && !out.contains("here.rs"),
+                "the scope's checkout, not the launch one:\n{out}"
+            );
+        }
+        assert!(
+            without_root.contains("blast: `hello` signature changed — 1 caller may need updating"),
+            "blast counts callers in the scope's checkout:\n{without_root}"
+        );
+
+        commit_all(other.path(), "change hello");
+        let log = diff_at(
+            launch.path(),
+            &DiffSource::Log("HEAD~1..HEAD".into()),
+            Some(dir),
+        )
+        .unwrap();
+        assert!(
+            log.contains("change hello"),
+            "log in the scope's checkout:\n{log}"
+        );
+    }
+
+    /// A relative scope that climbs out of the root's repository names the
+    /// repository it lands in, as an absolute one does.
+    #[test]
+    fn relative_scope_that_leaves_the_repository_diffs_where_it_lands() {
+        let parent = tempfile::tempdir().expect("failed to create tempdir");
+        let launch = parent.path().join("launch");
+        let other = parent.path().join("other");
+        for (repo, file) in [(&launch, "here.rs"), (&other, "prompts/base.rs")] {
+            fs::create_dir_all(repo).unwrap();
+            git(repo, &["init", "-q"]);
+            write_files(repo, &[(file, "fn f() {\n    1\n}\n")]);
+            commit_all(repo, "base");
+            write_files(repo, &[(file, "fn f() {\n    2\n}\n")]);
+        }
+        let out = diff_at(
+            &launch,
+            &DiffSource::GitUncommitted,
+            Some("../other/prompts"),
+        )
+        .unwrap();
+        assert!(
+            out.contains("prompts/base.rs") && !out.contains("here.rs"),
+            "the checkout the scope lands in:\n{out}"
+        );
+    }
+
+    /// A patch names its files from a repository it does not record, so an
+    /// absolute scope has nothing to match. It is refused, never answered
+    /// with "No changes".
+    #[test]
+    fn absolute_scope_on_a_patch_is_refused() {
+        let dir = setup_test_repo();
+        let patch = dir.path().join("test.patch");
+        fs::write(
+            &patch,
+            "diff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,1 +1,1 @@\n-fn hello() {\n+fn hullo() {\n",
+        )
+        .unwrap();
+        let scope = dir.path().join("src");
+        let scope = scope.to_str().unwrap();
+        let err = diff_at(dir.path(), &DiffSource::Patch(patch), Some(scope)).unwrap_err();
+        assert!(err.contains(scope) && err.contains("absolute"), "{err}");
+    }
+
+    /// An absolute scope outside every repository has no diff to show, so it
+    /// is an error, never "No changes".
+    #[test]
+    fn absolute_scope_outside_a_repository_is_an_error() {
+        let launch = repo_with(&[("here.rs", "fn here() {}\n")]);
+        let outside = tempfile::tempdir().expect("failed to create tempdir");
+        let scope = outside.path().to_str().unwrap();
+        let err = diff_at(launch.path(), &DiffSource::GitUncommitted, Some(scope)).unwrap_err();
+        assert!(
+            err.contains(scope) && err.contains("not a git repository"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn scope_that_matches_several_files_by_name_is_ambiguous() {
+        let dir = repo_with(&[
+            ("a/mod.rs", "fn a() {\n    1\n}\n"),
+            ("b/mod.rs", "fn b() {\n    1\n}\n"),
+        ]);
+        write_files(
+            dir.path(),
+            &[
+                ("a/mod.rs", "fn a() {\n    2\n}\n"),
+                ("b/mod.rs", "fn b() {\n    2\n}\n"),
+            ],
+        );
+        let err = diff_at(dir.path(), &DiffSource::GitUncommitted, Some("mod.rs")).unwrap_err();
+        assert!(
+            err.contains("a/mod.rs") && err.contains("b/mod.rs"),
+            "{err}"
+        );
+        let out = diff_at(dir.path(), &DiffSource::GitUncommitted, Some("a/mod.rs")).unwrap();
+        assert!(out.contains("# Diff: a/mod.rs"), "{out}");
+    }
+
+    #[test]
+    fn scoped_detail_keeps_removed_lines_of_a_text_file() {
+        let dir = repo_with(&[("notes.txt", "one\ntwo\n")]);
+        write_files(dir.path(), &[("notes.txt", "one\nthree\n")]);
+        commit_all(dir.path(), "edit notes");
+        let out = diff_at(dir.path(), &last_commit(), Some("notes.txt")).unwrap();
+        assert!(out.contains("+1/\u{2212}1 lines"), "{out}");
+        assert!(out.contains("-   2| two"), "removed line:\n{out}");
+        assert!(out.contains("+   2| three"), "added line:\n{out}");
+    }
+
+    #[test]
+    fn scoped_detail_keeps_removed_lines_of_a_function() {
+        let dir = repo_with(&[(
+            "src/lib.rs",
+            "fn keep() {\n    1\n}\n\nfn edit() {\n    let a = 1;\n    let b = 2;\n    a + b\n}\n",
+        )]);
+        write_files(
+            dir.path(),
+            &[(
+                "src/lib.rs",
+                "fn keep() {\n    1\n}\n\nfn edit() {\n    let a = 1;\n    let b = 3;\n    a + b\n}\n",
+            )],
+        );
+        let out = diff_at(dir.path(), &DiffSource::GitUncommitted, Some("src/lib.rs")).unwrap();
+        assert!(out.contains("+1/\u{2212}1 lines"), "{out}");
+        // Real file line numbers, not counted from the symbol's first line.
+        assert!(
+            out.contains("-   7|     let b = 2;"),
+            "removed line:\n{out}"
+        );
+        assert!(out.contains("+   7|     let b = 3;"), "added line:\n{out}");
+    }
+
+    const TWO_RUNS: &str = "class A {\n  run() {\n    const value = 1;\n    return value;\n  }\n}\n\nclass B {\n  run() {\n    const value = 1;\n    return value;\n  }\n}\n";
+
+    fn repo_with_two_runs_changed() -> tempfile::TempDir {
+        let dir = repo_with(&[("src/service.ts", TWO_RUNS)]);
+        let changed =
+            TWO_RUNS
+                .replacen("value = 1", "value = 2", 1)
+                .replacen("value = 1", "value = 3", 1);
+        write_files(dir.path(), &[("src/service.ts", &changed)]);
+        commit_all(dir.path(), "change both runs");
+        dir
+    }
+
+    #[test]
+    fn same_named_methods_keep_their_own_changes() {
+        let dir = repo_with_two_runs_changed();
+        let out = diff_at(dir.path(), &last_commit(), Some("src/service.ts")).unwrap();
+        let section = |name: &str| {
+            let start = out
+                .find(&format!("] {name} —"))
+                .unwrap_or_else(|| panic!("no {name} section:\n{out}"));
+            let rest = &out[start..];
+            let end = rest[1..].find("\n## ").map_or(rest.len(), |i| i + 1);
+            rest[..end].to_string()
+        };
+        let a = section("A::run");
+        let b = section("B::run");
+        assert!(a.contains("value = 2") && !a.contains("value = 3"), "{a}");
+        assert!(b.contains("value = 3") && !b.contains("value = 2"), "{b}");
+        // Each changed line shows once, under its innermost symbol.
+        assert_eq!(out.matches("+   3|").count(), 1, "{out}");
+        assert!(out.contains("+2/\u{2212}2 lines"), "{out}");
+    }
+
+    #[test]
+    fn diff_lists_symbols_in_file_order() {
+        let dir = repo_with_two_runs_changed();
+        let out = diff_at(dir.path(), &last_commit(), None).unwrap();
+        let names: Vec<&str> = out
+            .lines()
+            .filter(|l| l.starts_with("  ["))
+            .filter_map(|l| l.split_whitespace().nth(1))
+            .collect();
+        assert_eq!(names, ["A", "A::run", "B", "B::run"], "{out}");
+        let detail = diff_at(dir.path(), &last_commit(), Some("src/service.ts")).unwrap();
+        for _ in 0..5 {
+            assert_eq!(
+                diff_at(dir.path(), &last_commit(), Some("src/service.ts")).unwrap(),
+                detail
+            );
+        }
+    }
+
+    #[test]
+    fn formatting_a_signature_is_not_a_signature_change() {
+        let dir = repo_with(&[(
+            "src/fmt.ts",
+            "class Service {\n  run(value: string, count: number): string | number {\n    return value;\n  }\n}\n",
+        )]);
+        write_files(
+            dir.path(),
+            &[(
+                "src/fmt.ts",
+                "class Service {\n  run(\n    value: /* text */ string,\n    count: number,\n  ):\n    | string\n    | number {\n    return value;\n  }\n}\n",
+            )],
+        );
+        let out = diff_at(dir.path(), &DiffSource::GitUncommitted, None).unwrap();
+        assert!(!out.contains("[~:sig]"), "{out}");
+        assert!(!out.contains("signature changed"), "{out}");
+        assert!(out.contains("Service::run"), "{out}");
+    }
+
+    #[test]
+    fn multiline_signature_change_is_a_signature_change() {
+        let old = "class Service {\n  run(\n    value: string\n  ): { result: string } {\n    return { result: value };\n  }\n}\n";
+        let dir = repo_with(&[("src/ml.ts", old)]);
+        write_files(
+            dir.path(),
+            &[("src/ml.ts", &old.replace("value: string", "value: number"))],
+        );
+        let out = diff_at(dir.path(), &DiffSource::GitUncommitted, Some("src/ml.ts")).unwrap();
+        assert!(out.contains("[~:sig] Service::run"), "{out}");
+        assert!(
+            out.contains("BEFORE: run(value: string): { result: string }"),
+            "{out}"
+        );
+        assert!(
+            out.contains("AFTER:  run(value: number): { result: string }"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn signature_change_names_the_symbol_once() {
+        let dir = repo_with(&[(
+            "src/sub.cpp",
+            "int sub(int a, int b) {\n    return a - b;\n}\n",
+        )]);
+        write_files(
+            dir.path(),
+            &[(
+                "src/sub.cpp",
+                "int sub(int a, int b, int c) {\n    return a - b - c;\n}\n",
+            )],
+        );
+        let out = diff_at(dir.path(), &DiffSource::GitUncommitted, None).unwrap();
+        let line = out
+            .lines()
+            .find(|l| l.contains("[~:sig]"))
+            .unwrap_or_else(|| panic!("no signature line:\n{out}"));
+        assert_eq!(line.matches("sub(").count(), 2, "{line}");
+        assert!(
+            line.contains("int sub(int a, int b) → int sub(int a, int b, int c)"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn three_dot_range_compares_from_the_merge_base() {
+        let dir = repo_with(&[(
+            "src/a.rs",
+            "fn alpha() {\n    1\n}\n\nfn beta() {\n    2\n}\n",
+        )]);
+        git(dir.path(), &["branch", "-q", "base"]);
+        git(dir.path(), &["checkout", "-q", "-b", "feat"]);
+        write_files(
+            dir.path(),
+            &[(
+                "src/a.rs",
+                "fn alpha() {\n    100\n}\n\nfn beta() {\n    2\n}\n\nfn gamma() {\n    3\n}\n",
+            )],
+        );
+        commit_all(dir.path(), "feat");
+        git(dir.path(), &["checkout", "-q", "base"]);
+        write_files(dir.path(), &[("other.txt", "other\n")]);
+        commit_all(dir.path(), "base moves on");
+
+        let out = diff_at(dir.path(), &DiffSource::GitRef("base...feat".into()), None).unwrap();
+        assert!(out.contains("[~]") && out.contains("alpha"), "{out}");
+        assert!(out.contains("[+]") && out.contains("gamma"), "{out}");
+        assert!(
+            !out.contains("other.txt"),
+            "three dots start at the merge base:\n{out}"
+        );
+    }
+
+    /// A hunk's context lines inside an unchanged symbol belong to that
+    /// symbol, which shows no lines, so they never reach another block.
+    #[test]
+    fn context_inside_an_unchanged_symbol_stays_with_it() {
+        let dir = repo_with(&[(
+            "src/a.rs",
+            "fn alpha() {\n    1\n}\n\nfn beta() {\n    2\n}\n",
+        )]);
+        write_files(
+            dir.path(),
+            &[(
+                "src/a.rs",
+                "fn alpha() {\n    100\n}\n\nfn beta() {\n    2\n}\n\nfn gamma() {\n    3\n}\n",
+            )],
+        );
+        commit_all(dir.path(), "edit alpha, add gamma");
+        let out = diff_at(dir.path(), &last_commit(), Some("src/a.rs")).unwrap();
+        assert!(out.contains("## [ ] beta (L5-7, unchanged)"), "{out}");
+        let outside = &out[out.find("## outside symbols").expect(&out)..];
+        assert_eq!(
+            outside, "## outside symbols\n      4| \n  +   8| \n",
+            "{out}"
+        );
+    }
+
+    /// The same holds inside a changed type: an unchanged member keeps its
+    /// context, so the type's block shows only the type's own lines.
+    #[test]
+    fn context_inside_an_unchanged_member_stays_with_it() {
+        let class = "class A {\n  // v1\n  run() {\n    return 1;\n  }\n}\n";
+        let dir = repo_with(&[("src/a.ts", class)]);
+        write_files(dir.path(), &[("src/a.ts", &class.replace("v1", "v2"))]);
+        commit_all(dir.path(), "edit the comment");
+        let out = diff_at(dir.path(), &last_commit(), Some("src/a.ts")).unwrap();
+        assert!(out.contains("## [ ] A::run (L3-5, unchanged)"), "{out}");
+        assert!(out.contains("+   2|   // v2"), "{out}");
+        assert!(!out.contains("return 1;"), "{out}");
+    }
+
+    #[test]
+    fn repo_without_commits_diffs_against_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        write_files(dir.path(), &[("fresh.rs", "fn fresh() {\n    1\n}\n")]);
+        git(dir.path(), &["add", "fresh.rs"]);
+        for source in [DiffSource::GitUncommitted, DiffSource::GitStaged] {
+            let out = diff_at(dir.path(), &source, None).unwrap();
+            assert!(out.contains("[+]") && out.contains("fresh"), "{out}");
+        }
+    }
+
+    #[test]
+    fn log_includes_the_root_commit() {
+        let dir = repo_with(&[("src/a.rs", "fn alpha() {\n    1\n}\n")]);
+        write_files(dir.path(), &[("src/a.rs", "fn alpha() {\n    2\n}\n")]);
+        commit_all(dir.path(), "second");
+        let out = diff_at(dir.path(), &DiffSource::Log("HEAD".into()), None).unwrap();
+        assert!(out.contains("2 commits"), "{out}");
+        assert!(
+            out.contains("\"base\"") && out.contains("[+] alpha"),
+            "{out}"
+        );
+    }
+
+    /// The search filter drops files; each kept file keeps its own
+    /// generated/binary label, not the label of a dropped neighbour.
+    #[test]
+    fn search_keeps_each_file_with_its_own_label() {
+        let dir = repo_with(&[
+            ("package-lock.json", "{\n  \"a\": 1\n}\n"),
+            ("src/lib.rs", "fn lib_fn() {\n    1\n}\n"),
+        ]);
+        write_files(
+            dir.path(),
+            &[
+                ("package-lock.json", "{\n  \"a\": 2\n}\n"),
+                ("src/lib.rs", "fn lib_fn() {\n    UNIQUE_MARKER\n}\n"),
+            ],
+        );
+        let out = diff_configured(
+            &DiffSource::GitUncommitted,
+            dir.path(),
+            None,
+            Some("UNIQUE_MARKER"),
+            None,
+            0,
+            None,
+        )
+        .unwrap();
+        assert!(out.contains("## src/lib.rs (1 symbol)"), "{out}");
+        assert!(!out.contains("generated"), "{out}");
+    }
+
+    #[test]
+    fn generated_file_counts_its_changed_lines() {
+        let dir = repo_with(&[("package-lock.json", "{\n  \"a\": 1\n}\n")]);
+        write_files(
+            dir.path(),
+            &[("package-lock.json", "{\n  \"a\": 2,\n  \"b\": 3\n}\n")],
+        );
+        let out = diff_at(dir.path(), &DiffSource::GitUncommitted, None).unwrap();
+        assert!(out.contains("generated, 3 lines changed"), "{out}");
+    }
+
+    /// `file:name` picks the one changed symbol of that name. An unchanged
+    /// symbol of the same name in another type is no rival.
+    #[test]
+    fn function_scope_ignores_unchanged_symbols_of_the_same_name() {
+        let dir = repo_with(&[("src/service.ts", TWO_RUNS)]);
+        let changed = TWO_RUNS.replacen("value = 1", "value = 2", 1);
+        write_files(dir.path(), &[("src/service.ts", &changed)]);
+        let out = diff_at(
+            dir.path(),
+            &DiffSource::GitUncommitted,
+            Some("src/service.ts:run"),
+        )
+        .unwrap();
+        assert!(!out.contains("ambiguous"), "{out}");
+        assert!(out.contains("A::run") && out.contains("value = 2"), "{out}");
+    }
+
+    /// `X^!` is the change `X` made, and `X^-1` the same: git reads both as
+    /// the range from `X`'s first parent to `X`. Read as one revision
+    /// compared with the working tree, no symbol could be matched.
+    #[test]
+    fn parent_shorthands_name_the_commit_s_own_change() {
+        let dir = repo_with(&[("src/a.rs", "fn alpha() {\n    1\n}\n")]);
+        write_files(dir.path(), &[("src/a.rs", "fn alpha() {\n    2\n}\n")]);
+        commit_all(dir.path(), "second");
+        // A later, uncommitted edit must not leak into the commit's diff.
+        write_files(dir.path(), &[("src/a.rs", "fn alpha() {\n    3\n}\n")]);
+        let range = diff_at(dir.path(), &last_commit(), None).unwrap();
+        assert!(range.contains("[~]      alpha"), "{range}");
+        for spec in ["HEAD^!", "HEAD^-1", "HEAD^-"] {
+            let source = resolve_source(Some(spec), None, None, None, None).unwrap();
+            let out = diff_at(dir.path(), &source, None).unwrap();
+            assert!(out.contains("[~]      alpha"), "{spec}:\n{out}");
+            assert!(out.contains("1 file"), "{spec}:\n{out}");
+        }
+        // `X^@` names every parent of X, which compares nothing with nothing
+        // the way a two-sided diff does.
+        let err = resolve_source(Some("HEAD^@"), None, None, None, None).unwrap_err();
+        assert!(err.contains("^!"), "{err}");
+    }
+
+    /// When the blast search stops at its bound, a changed symbol it found
+    /// no call for may have callers it never reached. It says so, where no
+    /// line would read as "no callers".
+    #[test]
+    fn diff_blast_that_stopped_says_which_symbols_it_did_not_count() {
+        let calls = "fn caller() {\n    hello();\n    hello();\n    hello();\n}\n";
+        let mut files = vec![(
+            "src/main.rs".to_string(),
+            "fn hello() {\n    1;\n}\n\nfn quiet() {\n    2;\n}\n".to_string(),
+        )];
+        for i in 0..40 {
+            files.push((format!("src/c{i:02}.rs"), calls.to_string()));
+        }
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+        let dir = repo_with(&files);
+        write_files(
+            dir.path(),
+            &[(
+                "src/main.rs",
+                "fn hello(n: u8) {\n    1;\n}\n\nfn quiet(n: u8) {\n    2;\n}\n",
+            )],
+        );
+        let out = diff_configured(
+            &DiffSource::GitUncommitted,
+            dir.path(),
+            None,
+            None,
+            Some(WalkConfig::default()),
+            0,
+            None,
+        )
+        .unwrap();
+        assert!(
+            out.contains("blast: `hello` signature changed — at least "),
+            "{out}"
+        );
+        assert!(
+            out.contains("blast: `quiet` signature changed — callers not counted"),
+            "{out}"
+        );
+    }
+
+    /// A move keeps its owner: `A::run` gone from one file and `B::run` new
+    /// in another are a deletion and an addition, while a top-level
+    /// function that changes file is a move.
+    #[test]
+    fn a_move_across_files_keeps_the_symbol_s_owner() {
+        let dir = repo_with(&[
+            ("a.ts", "class A {\n  run() {\n    return 1;\n  }\n}\n\nfunction helper() {\n  return 2;\n}\n"),
+            ("b.ts", "class B {\n  stop() {\n    return 3;\n  }\n}\n"),
+        ]);
+        write_files(
+            dir.path(),
+            &[
+                ("a.ts", "class A {\n}\n"),
+                (
+                    "b.ts",
+                    "class B {\n  stop() {\n    return 3;\n  }\n  run() {\n    return 1;\n  }\n}\n\nfunction helper() {\n  return 2;\n}\n",
+                ),
+            ],
+        );
+        let out = diff_at(dir.path(), &DiffSource::GitUncommitted, None).unwrap();
+        assert!(out.contains("[-]      A::run"), "{out}");
+        assert!(out.contains("[+]      B::run"), "{out}");
+        assert!(out.contains("[↦]      helper"), "{out}");
+    }
+
+    /// A file over the size cap is not searched for callers; when it names
+    /// a changed symbol, the blast says so.
+    #[test]
+    fn diff_blast_names_a_big_file_it_did_not_search() {
+        let limit = usize::try_from(tilth_core::source::MAX_FILE_SIZE).unwrap();
+        let pad = "// padding line to push the file over the size limit\n".repeat(limit / 50 + 1);
+        let big = format!("{pad}fn b() {{\n    hello();\n}}\n");
+        let dir = repo_with(&[
+            ("src/main.rs", "fn hello() {\n    1;\n}\n"),
+            ("src/big.rs", &big),
+        ]);
+        write_files(
+            dir.path(),
+            &[("src/main.rs", "fn hello(n: u8) {\n    1;\n}\n")],
+        );
+        let out = diff_configured(
+            &DiffSource::GitUncommitted,
+            dir.path(),
+            None,
+            None,
+            Some(WalkConfig::default()),
+            0,
+            None,
+        )
+        .unwrap();
+        assert!(
+            out.contains(
+                "⚠ blast: 1 file over 1000 KB contains `hello` and was not searched: src/big.rs"
+            ),
+            "{out}"
+        );
+    }
+
+    /// Blast counts the callers under the caller's root, not under the whole
+    /// repository the root sits in.
+    #[test]
+    fn diff_blast_counts_callers_under_root_only() {
+        let calls = "fn caller() {\n    hello();\n}\n";
+        let dir = repo_with(&[
+            ("app/src/main.rs", "fn hello() {\n    1;\n}\n"),
+            ("app/src/c.rs", calls),
+            ("other/c.rs", calls),
+        ]);
+        write_files(
+            dir.path(),
+            &[("app/src/main.rs", "fn hello(n: u8) {\n    1;\n}\n")],
+        );
+        let out = diff_configured(
+            &DiffSource::GitUncommitted,
+            &dir.path().join("app"),
+            None,
+            None,
+            Some(WalkConfig::default()),
+            0,
+            None,
+        )
+        .unwrap();
+        assert!(
+            out.contains("blast: `hello` signature changed — 1 caller may need updating"),
+            "{out}"
+        );
+    }
+
+    /// In log mode `file:function` keeps the commits that changed that
+    /// function, and names only it.
+    #[test]
+    fn log_function_scope_keeps_commits_that_changed_the_function() {
+        let dir = repo_with(&[(
+            "src/a.rs",
+            "fn alpha() {\n    1\n}\n\nfn beta() {\n    1\n}\n",
+        )]);
+        write_files(
+            dir.path(),
+            &[(
+                "src/a.rs",
+                "fn alpha() {\n    2\n}\n\nfn beta() {\n    1\n}\n",
+            )],
+        );
+        commit_all(dir.path(), "touch alpha");
+        write_files(
+            dir.path(),
+            &[(
+                "src/a.rs",
+                "fn alpha() {\n    2\n}\n\nfn beta() {\n    2\n}\n",
+            )],
+        );
+        commit_all(dir.path(), "touch beta");
+        let out = diff_at(
+            dir.path(),
+            &DiffSource::Log("HEAD~2..HEAD".into()),
+            Some("src/a.rs:beta"),
+        )
+        .unwrap();
+        assert!(out.contains("1 commit,"), "{out}");
+        assert!(
+            out.contains("touch beta") && !out.contains("touch alpha"),
+            "{out}"
+        );
+        assert!(out.contains("[~] beta") && !out.contains("alpha"), "{out}");
+        let err = diff_at(
+            dir.path(),
+            &DiffSource::Log("HEAD~2..HEAD".into()),
+            Some("src/:beta"),
+        )
+        .unwrap_err();
+        assert!(err.contains("needs a file scope"), "{err}");
+    }
+
+    /// `dir:function` is refused in log mode whether or not a commit of the
+    /// range touched the directory. Checked inside the commit loop, it was
+    /// refused only then, and a range that never touched it logged nothing.
+    #[test]
+    fn log_refuses_a_function_in_a_directory_the_range_never_touched() {
+        let dir = repo_with(&[
+            ("src/a.rs", "fn alpha() {\n    1\n}\n"),
+            ("lib/b.rs", "fn beta() {\n    1\n}\n"),
+        ]);
+        write_files(dir.path(), &[("src/a.rs", "fn alpha() {\n    2\n}\n")]);
+        commit_all(dir.path(), "touch alpha");
+        for scope in ["lib:beta", "lib/:beta"] {
+            let err = diff_at(
+                dir.path(),
+                &DiffSource::Log("HEAD~1..HEAD".into()),
+                Some(scope),
+            )
+            .unwrap_err();
+            assert!(err.contains("needs a file scope"), "{scope}: {err}");
+        }
+    }
+
+    /// The overview's lines after its `# Diff:` header, whose token count
+    /// grows with the output.
+    fn after_header(out: &str) -> &str {
+        out.split_once('\n').map_or("", |(_, rest)| rest)
+    }
+
+    /// `expand: N` keeps the overview as it is and adds, below it, the
+    /// sections of the first N changed symbols, as a file scope prints them.
+    #[test]
+    fn expand_adds_the_first_changed_symbols_below_the_overview() {
+        let three = |n: u8| {
+            format!("fn alpha() {{\n    {n}\n}}\n\nfn beta() {{\n    {n}\n}}\n\nfn gamma() {{\n    {n}\n}}\n")
+        };
+        let dir = repo_with(&[("src/lib.rs", &three(1))]);
+        write_files(dir.path(), &[("src/lib.rs", &three(2))]);
+        let run = |expand| {
+            diff_configured(
+                &DiffSource::GitUncommitted,
+                dir.path(),
+                None,
+                None,
+                None,
+                expand,
+                None,
+            )
+            .unwrap()
+        };
+        let (plain, expanded) = (run(0), run(2));
+        let sections = "
+## [~] src/lib.rs:alpha — body changed (L1-3)
+      1| fn alpha() {
+  -   2|     1
+  +   2|     2
+      3| }
+
+## [~] src/lib.rs:beta — body changed (L5-7)
+      5| fn beta() {
+  -   6|     1
+  +   6|     2
+      7| }
+";
+        assert_eq!(
+            after_header(&expanded),
+            format!("{}{sections}", after_header(&plain)),
+            "{expanded}"
+        );
+    }
+
+    /// A changed type whose every changed line sits in a changed member has
+    /// no lines of its own to show, so it takes no place in the count.
+    #[test]
+    fn expand_skips_a_changed_symbol_with_no_lines_of_its_own() {
+        let two = |n: u8| {
+            format!("struct S;\n\nimpl S {{\n    fn a() {{\n        {n}\n    }}\n\n    fn b() {{\n        {n}\n    }}\n}}\n")
+        };
+        let dir = repo_with(&[("src/lib.rs", &two(1))]);
+        write_files(dir.path(), &[("src/lib.rs", &two(2))]);
+        let out = diff_configured(
+            &DiffSource::GitUncommitted,
+            dir.path(),
+            None,
+            None,
+            None,
+            2,
+            None,
+        )
+        .unwrap();
+        assert!(
+            out.contains("[~]      impl S"),
+            "the impl must be a change: {out}"
+        );
+        assert!(
+            out.contains("## [~] src/lib.rs:S::a — body changed"),
+            "{out}"
+        );
+        assert!(
+            out.contains("## [~] src/lib.rs:S::b — body changed"),
+            "{out}"
+        );
+        assert!(!out.contains("src/lib.rs:impl S"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod scoped_merge_regressions {
+    use super::tests::{git, setup_test_repo};
+    use super::*;
+    #[test]
+    fn git_scope_is_literal_and_limits_the_patch() {
+        let dir = setup_test_repo();
+        fs::write(dir.path().join("src/[literal].rs"), "fn target() { 1 }\n").unwrap();
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "-m", "literal path"]);
+        fs::write(dir.path().join("src/[literal].rs"), "fn target() { 2 }\n").unwrap();
+        fs::write(dir.path().join("src/main.rs"), "fn unrelated() {}\n").unwrap();
+        let source = DiffSource::GitUncommitted;
+        let sides = resolve_sides(&source, dir.path()).unwrap();
+        let scope = ScopeSpec::new("src/[literal].rs:target", dir.path(), Some(dir.path()));
+        let paths = scoped_git_paths(&source, &sides, dir.path(), &scope).unwrap();
+        let raw = run_git_diff_query(&source, &sides, dir.path(), &[], &paths).unwrap();
+        assert!(raw.contains("[literal].rs"));
+        assert!(!raw.contains("main.rs") && !raw.contains("unrelated"));
+    }
+
+    #[test]
+    fn scoped_move_detection_finds_external_file_without_leaking_its_output() {
+        let dir = setup_test_repo();
+        fs::write(
+            dir.path().join("src/old.rs"),
+            "pub fn moved() { println!(\"moved\"); }\n",
+        )
+        .unwrap();
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "-m", "source"]);
+        fs::write(dir.path().join("src/old.rs"), "// moved elsewhere\n").unwrap();
+        fs::create_dir(dir.path().join("destination")).unwrap();
+        fs::write(
+            dir.path().join("destination/new.rs"),
+            "pub fn moved() { println!(\"moved\"); }\n",
+        )
+        .unwrap();
+        git(dir.path(), &["add", "-A"]);
+        let output = diff(
+            &DiffSource::GitStaged,
+            Some(dir.path()),
+            Some("destination"),
+            None,
+            false,
+            0,
+            None,
+        )
+        .unwrap();
+        assert!(
+            output.contains("moved") && output.contains("from src/old.rs"),
+            "{output}"
+        );
+        assert!(!output.contains("## src/old.rs"), "{output}");
+    }
+
+    #[test]
+    fn scoped_move_candidate_limit_is_explicit() {
+        let dir = setup_test_repo();
+        fs::create_dir(dir.path().join("destination")).unwrap();
+        fs::write(
+            dir.path().join("destination/new.rs"),
+            "pub fn common() { 1 }\n",
+        )
+        .unwrap();
+        for i in 0..65 {
+            fs::write(dir.path().join(format!("candidate{i}.txt")), "common\n").unwrap();
+        }
+        git(dir.path(), &["add", "-A"]);
+        let output = diff(
+            &DiffSource::GitStaged,
+            Some(dir.path()),
+            Some("destination/new.rs"),
+            None,
+            false,
+            0,
+            None,
+        )
+        .unwrap();
+        assert!(
+            output.contains("cross-scope move detection skipped"),
+            "{output}"
+        );
+        assert!(!output.contains("candidate0.txt"), "{output}");
+        git(dir.path(), &["commit", "-m", "many move candidates"]);
+        let log = diff(
+            &DiffSource::Log("HEAD~1..HEAD".into()),
+            Some(dir.path()),
+            Some("destination/new.rs"),
+            None,
+            false,
+            0,
+            None,
+        )
+        .unwrap();
+        assert!(log.contains("cross-scope move detection skipped"), "{log}");
     }
 }

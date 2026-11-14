@@ -1,4 +1,4 @@
-//! Ranked search pages shared by CLI and MCP. Unpaged search keeps its fast caps.
+//! Ranked search pages shared by CLI and MCP. Every search counts eligible matches.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -103,6 +103,10 @@ pub(crate) fn collect(
 }
 
 /// Render only the requested ranked matches, without reordering them into facets.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
 fn render(
     result: &SearchResult,
     scopes: &[PathBuf],
@@ -175,6 +179,10 @@ fn finish(bodies: &[String], navigation: &[String], budget: Option<u64>) -> Stri
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
 pub(crate) fn search(
     query: &str,
     kind: &str,

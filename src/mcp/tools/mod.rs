@@ -92,7 +92,7 @@ pub(super) fn resolve_scope(
     root: Option<&std::path::Path>,
     hint: crate::FileScopeHint,
 ) -> Result<(PathBuf, Option<String>), String> {
-    let cwd = std::env::current_dir().ok();
+    let cwd = crate::config::launch_dir().ok();
     resolve_scope_at(args, root, cwd.as_deref(), hint)
 }
 
@@ -211,10 +211,20 @@ pub(super) fn resolve_read_path(
 }
 
 pub(super) fn apply_budget(output: &str, budget: Option<u64>) -> String {
-    match budget {
-        Some(b) => crate::budget::apply(output, b),
-        None => crate::budget::apply(output, crate::budget::DEFAULT_BUDGET),
-    }
+    budget.map_or_else(
+        || crate::budget::apply(output, crate::budget::DEFAULT_BUDGET),
+        |b| crate::budget::apply(output, b),
+    )
+}
+
+pub(super) const NO_ROOT: &str =
+    "the server has no project root: the directory it was launched in \
+    cannot be read, and no --scope or client root was given. Pass an absolute path or scope, \
+    or set \"root\" to an absolute checkout directory.";
+pub(super) fn require_root(
+    server_root: Option<&std::path::Path>,
+) -> Result<&std::path::Path, String> {
+    server_root.ok_or_else(|| NO_ROOT.to_string())
 }
 
 #[cfg(test)]

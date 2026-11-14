@@ -46,7 +46,7 @@ fn generate_inner(
             entry
                 .path()
                 .strip_prefix(scope)
-                .unwrap_or(entry.path())
+                .unwrap_or_else(|_| entry.path())
                 .components()
                 .count()
                 .saturating_sub(1)
@@ -72,7 +72,7 @@ fn generate_inner(
             continue;
         }
 
-        let parent = rel.parent().unwrap_or(Path::new("")).to_path_buf();
+        let parent = rel.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
         let name = rel
             .file_name()
             .and_then(|n| n.to_str())
@@ -93,9 +93,8 @@ fn generate_inner(
                 let outline_str = cache.get_or_compute_with_cap(path, mtime, true, || {
                     // Best-effort: an unreadable file contributes no outline symbols rather than
                     // aborting the map. Errors are intentionally swallowed here.
-                    let content = std::fs::read_to_string(path).unwrap_or_default();
-                    let buf = content.as_bytes();
-                    outline::generate(path, file_type, &content, buf, true)
+                    let content = crate::read::source::text(path).unwrap_or_default();
+                    outline::generate(path, file_type, &content, true)
                 });
 
                 Some(extract_symbol_names(&outline_str))
@@ -173,7 +172,10 @@ fn compute_dir_totals(tree: &BTreeMap<PathBuf, Vec<FileEntry>>) -> BTreeMap<Path
 /// that would round to `"1000.0k"` under `{:.1}` formatting roll cleanly into
 /// the M tier (`"1.0M"`) instead of producing four-digit k labels.
 fn fmt_tokens(n: u64) -> String {
-    #[allow(clippy::cast_precision_loss)] // display-only; mantissa loss is fine for summaries
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "by design: these floats are bounded display and similarity calculations"
+    )] // display-only; mantissa loss is fine for summaries
     let f = n as f64;
     if f >= 999_950.0 {
         format!("{:.1}M", f / 1_000_000.0)

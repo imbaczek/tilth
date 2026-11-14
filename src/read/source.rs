@@ -24,6 +24,10 @@ impl Drop for SnapshotGuard {
         });
     }
 }
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: the snapshot guard installs Some for the entire synchronous closure and restores it on unwind"
+)]
 pub(crate) fn with_snapshot<T>(render: impl FnOnce() -> T) -> (T, bool) {
     let guard = SnapshotGuard(REQUEST.with(|slot| slot.replace(Some(Snapshot::default()))));
     let result = render();
@@ -42,9 +46,13 @@ pub(crate) fn mark_incomplete() {
         }
     });
 }
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: the snapshot guard installs Some for the entire synchronous closure and restores it on unwind"
+)]
 pub(crate) fn bytes(path: &Path) -> io::Result<Arc<[u8]>> {
     if !active() {
-        return std::fs::read(path).map(Arc::from);
+        return tilth_core::source::read(path).map(Arc::from);
     }
     if let Some(bytes) = REQUEST.with(|slot| {
         slot.borrow()
@@ -89,8 +97,10 @@ fn capture(path: &Path, remaining: usize) -> io::Result<Arc<[u8]>> {
         io::Error::other("tagged read snapshots exceed 64 MiB per request; omit tag options to read without snapshots")
     };
     for _ in 0..2 {
-        let mut file = std::fs::File::open(path)?;
-        let before = file.metadata()?;
+        let Some(mut file) = tilth_core::source::OpenFile::open(path)? else {
+            return Ok(Arc::from([]));
+        };
+        let before = file.metadata().clone();
         if !before.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -101,13 +111,13 @@ fn capture(path: &Path, remaining: usize) -> io::Result<Arc<[u8]>> {
             return Err(too_large());
         }
         let mut bytes = Vec::new();
-        (&mut file)
+        file.reader()?
             .take(remaining as u64 + 1)
             .read_to_end(&mut bytes)?;
         if bytes.len() > remaining {
             return Err(too_large());
         }
-        let after = file.metadata()?;
+        let after = file.current_metadata()?;
         if before.len() == after.len()
             && after.len() == bytes.len() as u64
             && before.modified().ok() == after.modified().ok()
@@ -120,35 +130,22 @@ fn capture(path: &Path, remaining: usize) -> io::Result<Arc<[u8]>> {
     ))
 }
 
+/// Text for views that hash physical lines; retain the UTF-8 byte-order mark.
+pub(crate) fn physical_text(path: &Path) -> io::Result<String> {
+    Ok(String::from_utf8_lossy(&bytes(path)?).into_owned())
+}
+
 pub(crate) fn text(path: &Path) -> io::Result<String> {
-    String::from_utf8(bytes(path)?.to_vec())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
-/// Ordinary full reads retain their mmap path; tagged reads own their bytes.
-pub(crate) enum Buffer {
-    Mapped(memmap2::Mmap),
-    Owned(Arc<[u8]>),
-}
-impl std::ops::Deref for Buffer {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        match self {
-            Self::Mapped(b) => b,
-            Self::Owned(b) => b,
-        }
+    let bytes = bytes(path)?;
+    if crate::lang::detection::is_binary(&bytes) {
+        return Ok(String::new());
     }
+    Ok(tilth_core::source::strip_bom(&String::from_utf8_lossy(&bytes)).to_owned())
 }
+/// Owned file bytes, shared within a conditional-read request.
+pub(crate) type Buffer = Arc<[u8]>;
 pub(crate) fn map(path: &Path) -> io::Result<Buffer> {
-    if active() {
-        return bytes(path).map(Buffer::Owned);
-    }
-    let file = std::fs::File::open(path)?;
-    if file.metadata()?.len() == 0 {
-        return Ok(Buffer::Owned(Arc::from([])));
-    }
-    // SAFETY: preserves the existing untagged mmap behavior. Tagged reads never
-    // map mutable filesystem bytes beneath their captured view.
-    unsafe { memmap2::Mmap::map(&file) }.map(Buffer::Mapped)
+    bytes(path)
 }
 #[cfg(test)]
 mod tests {
@@ -199,5 +196,34 @@ mod tests {
             assert_eq!(&*bytes(&a).unwrap(), b"old");
         });
         assert_eq!(&*with_snapshot(|| bytes(&link).unwrap()).0, b"new");
+    }
+}
+
+#[cfg(test)]
+mod view_regressions {
+    use std::fmt::Write as _;
+    #[test]
+    fn tagged_auto_reads_preserve_names_under_a_tight_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("lib.rs");
+        let mut source = String::new();
+        for i in 0..40 {
+            let _ = writeln!(source, "fn function_{i:02}() {{ let counter = 0; }}");
+        }
+        std::fs::write(&path, source).unwrap();
+        let cache = crate::cache::OutlineCache::new();
+        let ordinary =
+            crate::read::read_file_with_budget(&path, None, false, &cache, false, Some(400))
+                .unwrap();
+        let (tagged, complete) = super::with_snapshot(|| {
+            crate::read::read_file_with_budget(&path, None, false, &cache, false, Some(400))
+                .unwrap()
+        });
+        assert!(complete);
+        for i in 0..40 {
+            let name = format!("function_{i:02}");
+            assert!(ordinary.contains(&name), "{ordinary}");
+            assert!(tagged.contains(&name), "{tagged}");
+        }
     }
 }

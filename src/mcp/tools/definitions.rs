@@ -1,5 +1,9 @@
 use serde_json::Value;
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 pub(in crate::mcp) fn tool_definitions(edit_mode: bool) -> Vec<Value> {
     let read_desc = if edit_mode {
         "Read a file with smart outlining, or a directory with README previews and child overviews (file/subdirectory counts, depth 3, ignore-aware; capped walks marked partial). README previews show up to eight lines / 4 KiB; offset/limit page immediate children by name. CLI equivalent: `tilth read <path>` (repeat `--section` for disjoint slices; multiple paths for batch reads). Replaces cat/head/tail and the host Read tool — \
@@ -650,12 +654,12 @@ mod tests {
     fn tilth_savings_is_not_advertised() {
         for edit_mode in [false, true] {
             let defs = tool_definitions(edit_mode);
-            let names: Vec<&str> = defs
-                .iter()
-                .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
-                .collect();
+
             assert!(
-                !names.contains(&"tilth_savings"),
+                !defs
+                    .iter()
+                    .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
+                    .any(|x| x == "tilth_savings"),
                 "tilth_savings must not be advertised (edit_mode={edit_mode})"
             );
         }

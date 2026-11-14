@@ -5,6 +5,14 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn run(root: &Path, args: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_tilth"))
         .current_dir(root)
@@ -19,6 +27,10 @@ fn run(root: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn files(root: &Path, count: usize) {
     for i in (0..count).rev() {
         fs::write(root.join(format!("file{i:03}.txt")), "data\n").unwrap();
@@ -295,6 +307,10 @@ fn deps_pages_collect_late_exports_and_preserve_all_record_sections() {
     ));
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn patch(root: &Path, files: usize, symbols: usize) -> String {
     let mut patch = String::new();
     for i in 0..files {
@@ -314,6 +330,10 @@ fn patch(root: &Path, files: usize, symbols: usize) -> String {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn diff_pages_use_files_then_symbol_blocks_and_filter_before_slicing() {
     let root = tempfile::tempdir().unwrap();
     let path = patch(root.path(), 7, 65);
@@ -420,6 +440,10 @@ fn diff_pages_use_files_then_symbol_blocks_and_filter_before_slicing() {
     );
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn git(root: &Path, args: &[&str]) {
     assert!(Command::new("git")
         .current_dir(root)
@@ -482,6 +506,10 @@ struct Mcp {
     id: u64,
 }
 impl Mcp {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+    )]
     fn new(root: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_tilth"))
             .current_dir(root)
@@ -501,6 +529,14 @@ impl Mcp {
         client.rpc("initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}));
         client
     }
+    #[expect(
+        clippy::unwrap_used,
+        reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+    )]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "by design: this boundary consumes its input consistently with sibling request helpers"
+    )]
     fn rpc(&mut self, method: &str, params: Value) -> Value {
         self.id += 1;
         writeln!(
@@ -516,6 +552,14 @@ impl Mcp {
         assert!(result.get("error").is_none(), "{result}");
         result["result"].clone()
     }
+    #[expect(
+        clippy::unwrap_used,
+        reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+    )]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "by design: this boundary consumes its input consistently with sibling request helpers"
+    )]
     fn tool(&mut self, name: &str, args: Value) -> String {
         let result = self.rpc("tools/call", json!({"name":name,"arguments":args}));
         assert_ne!(result["isError"], true, "{result}");

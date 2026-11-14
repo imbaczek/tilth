@@ -5,6 +5,10 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn fixture() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     let mut source = String::from("pub fn needle() {\n");
@@ -36,6 +40,10 @@ fn fixture() -> tempfile::TempDir {
     root
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn output(root: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_tilth"))
         .current_dir(root)
@@ -43,6 +51,14 @@ fn output(root: &Path, args: &[&str]) -> std::process::Output {
         .output()
         .unwrap()
 }
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn run(root: &Path, args: &[&str]) -> String {
     let output = output(root, args);
     assert!(
@@ -63,6 +79,10 @@ fn total(section: &str) -> usize {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn cli_pages_cover_each_section_beyond_old_caps_without_overlap() {
     let root = fixture();
     for section in ["callers", "tests", "callees", "siblings"] {
@@ -251,6 +271,10 @@ struct Mcp {
     id: u64,
 }
 impl Mcp {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+    )]
     fn new(root: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_tilth"))
             .current_dir(root)
@@ -270,6 +294,14 @@ impl Mcp {
         client.rpc("initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}));
         client
     }
+    #[expect(
+        clippy::unwrap_used,
+        reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+    )]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "by design: this boundary consumes its input consistently with sibling request helpers"
+    )]
     fn rpc(&mut self, method: &str, params: Value) -> Value {
         self.id += 1;
         writeln!(
@@ -285,6 +317,14 @@ impl Mcp {
         assert!(result.get("error").is_none(), "{result}");
         result["result"].clone()
     }
+    #[expect(
+        clippy::unwrap_used,
+        reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+    )]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "by design: this boundary consumes its input consistently with sibling request helpers"
+    )]
     fn tool(&mut self, args: Value) -> String {
         let result = self.rpc("tools/call", json!({"name":"tilth_grok","arguments":args}));
         assert_ne!(result["isError"], true, "{result}");
@@ -303,6 +343,10 @@ impl Drop for Mcp {
         let _ = self.child.wait();
     }
 }
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn continuation(output: &str) -> Value {
     let line = output
         .lines()

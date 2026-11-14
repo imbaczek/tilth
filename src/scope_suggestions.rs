@@ -40,7 +40,7 @@ pub(crate) fn suggestion_suffix(scope: &Path) -> String {
 
 /// Compare basenames so a correct filename can still be found under a moved directory.
 fn file_suggestions(scope: &Path) -> Vec<(f64, PathBuf)> {
-    let absolute = std::path::absolute(scope).unwrap_or_else(|_| scope.to_path_buf());
+    let absolute = crate::search_scopes::absolute_path(scope);
     let Some(name) = absolute.file_name() else {
         return Vec::new();
     };
@@ -107,7 +107,7 @@ fn shares_filename_component(target: &str, candidate: &str) -> bool {
 }
 
 fn directory_suggestions(scope: &Path) -> Vec<PathBuf> {
-    let Ok(cwd) = std::env::current_dir() else {
+    let Ok(cwd) = crate::config::launch_dir() else {
         return Vec::new();
     };
     let absolute = if scope.is_absolute() {
@@ -205,7 +205,10 @@ mod tests {
             "a-other.lisp"
         ));
         assert!(!shares_filename_component("wal-checkpoint", "wal"));
-        assert!(file_suggestions(&root.path().join("wal-veryverylongcheckpoint.lisp")).is_empty());
+        assert_eq!(
+            file_suggestions(&root.path().join("wal-veryverylongcheckpoint.lisp")),
+            [] as [(f64, std::path::PathBuf); 0]
+        );
     }
 
     #[test]
@@ -234,7 +237,10 @@ mod tests {
         let paths: Vec<_> = hints.into_iter().map(|(_, path)| path).collect();
         assert!(paths.windows(2).all(|pair| pair[0] < pair[1]));
         fs::write(root.path().join(".tilthignore"), "wal-*.lisp\n").unwrap();
-        assert!(file_suggestions(&missing).is_empty());
+        assert_eq!(
+            file_suggestions(&missing),
+            [] as [(f64, std::path::PathBuf); 0]
+        );
     }
 
     #[test]
@@ -260,7 +266,7 @@ mod tests {
     #[test]
     fn empty_directory_has_no_hints() {
         let root = tempfile::tempdir().unwrap();
-        assert!(suggestion_suffix(&root.path().join("missing")).is_empty());
+        assert_eq!(suggestion_suffix(&root.path().join("missing")), "");
     }
 
     #[test]
@@ -281,7 +287,7 @@ mod tests {
         fs::create_dir(root.path().join("existing")).unwrap();
         let missing = root.path().join("exsting");
         let error = crate::error::scope_io_error(&missing, fs::metadata(&missing).unwrap_err());
-        assert_eq!(error.exit_code(), 2);
+        assert_eq!(error.exit_code(), 3);
         assert!(error.to_string().contains("existing"));
         let error = crate::error::scope_io_error(
             &missing,

@@ -155,7 +155,8 @@ fn resolve_qualified_method(
     scope: &Path,
     exact_owner: bool,
 ) -> Result<Option<(ResolvedTarget, String, Lang)>, TilthError> {
-    let (mut definitions, _, _) = super::symbol::find_definitions(method, scope, None, usize::MAX)?;
+    let (mut definitions, _, _) =
+        super::symbol::find_definitions(&format!("{owner}::{method}"), scope, None, usize::MAX)?;
     super::rank::sort(&mut definitions, method, scope, None);
     let mut seen = HashSet::new();
     let mut selected = None;
@@ -164,13 +165,16 @@ fn resolve_qualified_method(
         let FileType::Code(lang) = detect_file_type(&definition.path) else {
             continue;
         };
+        if lang == Lang::CommonLisp {
+            continue;
+        }
         if !seen.insert(definition.path.clone()) {
             continue;
         }
         // Search already bounds candidate files to 1 MB. Qualify before
         // enforcing grok's target read cap: unrelated definitions must not
         // abort a valid request when TILTH_FULL_SIZE_CAP is lower than that.
-        let Ok(content) = fs::read_to_string(&definition.path) else {
+        let Ok(content) = crate::read::source::text(&definition.path) else {
             continue;
         };
         let entries = if exact_owner {
@@ -181,6 +185,12 @@ fn resolve_qualified_method(
         } else {
             get_qualified_entries(&content, lang, owner, method)
         };
+        if entries.is_empty() && definition.is_definition {
+            let query = format!("{owner}::{method}");
+            if let Ok(Some(result)) = resolve_def_by_query(&query, scope) {
+                return Ok(Some(result));
+            }
+        }
         count += entries.len();
         if selected.is_none() {
             if let Some(entry) = entries.first() {
@@ -200,10 +210,7 @@ fn resolve_qualified_method(
 /// `"Type::method"` → `"method"`, `"a::b::method"` → `"method"`,
 /// `"Type.method"` → `"method"`, `"method"` → `"method"`.
 fn split_qualified(name: &str) -> &str {
-    match name.rfind([':', '.']) {
-        Some(idx) => &name[idx + 1..],
-        None => name,
-    }
+    name.rfind([':', '.']).map_or(name, |idx| &name[idx + 1..])
 }
 
 /// Search for `query` as a symbol and resolve its top-ranked definition to a
@@ -218,11 +225,15 @@ fn resolve_def_by_query(
     // changes which definitions the walker collects and therefore which one
     // ranks first here. Grok's own caps come from `GrokCaps`.
     let result = search_symbol_raw(query, scope, None, false)?;
-    let definitions: Vec<_> = result.matches.iter().filter(|m| m.is_definition).collect();
+    let definitions: Vec<_> = result
+        .matches
+        .iter()
+        .filter(|m| m.is_definition && m.def_weight > 30)
+        .collect();
     let Some(top) = definitions.first() else {
         return Ok(None);
     };
-    let other_def_count = definitions.len().saturating_sub(1);
+    let other_def_count = result.code_definitions.saturating_sub(1);
     let (start, _end) = top.def_range.ok_or_else(|| TilthError::ParseError {
         path: top.path.clone(),
         reason: format!("definition match for `{query}` had no def_range"),
@@ -295,7 +306,7 @@ fn read_code_file(path: &Path) -> Result<(String, Lang), TilthError> {
             ),
         });
     }
-    let bytes = fs::read(path).map_err(|e| TilthError::IoError {
+    let bytes = tilth_core::source::read(path).map_err(|e| TilthError::IoError {
         path: path.to_path_buf(),
         source: e,
     })?;
@@ -311,8 +322,11 @@ fn read_code_file(path: &Path) -> Result<(String, Lang), TilthError> {
     }
     // Try the strict conversion first: it takes ownership of the buffer, so
     // the (near-universal) valid-UTF-8 case decodes without a second copy.
-    let content = String::from_utf8(bytes)
-        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    let content = tilth_core::source::into_text(bytes).ok_or_else(|| TilthError::InvalidQuery {
+        query: path.display().to_string(),
+        reason: "binary file cannot be parsed".into(),
+    })?;
+    let lang = crate::lang::refine_lang(lang, path, &content);
     Ok((content, lang))
 }
 
@@ -483,7 +497,7 @@ fn read_delegate_content(
     if callee_file == target_path {
         Some(target_content.to_string())
     } else if std::fs::metadata(callee_file).is_ok_and(|m| m.len() <= cap) {
-        fs::read_to_string(callee_file).ok()
+        crate::read::source::text(callee_file).ok()
     } else {
         None
     }
@@ -495,7 +509,10 @@ fn read_delegate_content(
 
 /// Per-section truncation caps. Defaults are strict — the point is to save context.
 #[derive(Debug, Clone, Copy)]
-#[allow(clippy::struct_field_names)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "by design: this explicit conversion preserves the existing output contract"
+)]
 pub struct GrokCaps {
     pub max_callees: usize,
     pub max_callers: usize,
@@ -609,6 +626,10 @@ pub(crate) fn grok_with_root(
     grok_collect(target_spec, scope, bloom, session, caps, root, None)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn grok_collect(
     target_spec: &str,
     scope: &Path,
@@ -749,7 +770,7 @@ fn grok_collect(
             }
         }
 
-        let prod_and_test: Vec<CallerMatch> = raw_callers
+        raw_callers
             .into_iter()
             .map(|(_, m)| m)
             .filter(|m| {
@@ -765,10 +786,6 @@ fn grok_collect(
                 })
             })
             .filter(|m| !is_recursive_call_site(m, &canonical_target, &target))
-            .collect();
-
-        prod_and_test
-            .into_iter()
             .partition::<Vec<_>, _>(|m| !is_test_file(&m.path) && !m.in_test)
     } else {
         (Vec::new(), Vec::new())
@@ -1017,6 +1034,10 @@ impl TsExportResolver {
         result
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+    )]
     fn reexports_as(
         &mut self,
         module: &Path,
@@ -1027,7 +1048,7 @@ impl TsExportResolver {
         let FileType::Code(lang) = detect_file_type(module) else {
             return false;
         };
-        let Ok(content) = fs::read_to_string(module) else {
+        let Ok(content) = crate::read::source::text(module) else {
             return false;
         };
         let Some(grammar) = crate::lang::outline::outline_language(lang) else {
@@ -1162,6 +1183,10 @@ impl TsExportResolver {
                 .any(|source| self.resolve_inner(source, exported, visiting, depth + 1))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "by design: the compatibility API carries explicit selection and rendering context"
+    )]
     fn local_instance_matches(
         &mut self,
         module: &Path,
@@ -1244,6 +1269,10 @@ impl TsExportResolver {
         self.type_matches_in_module(module, binding, ty, bytes, imports, visiting, depth)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "by design: the compatibility API carries explicit selection and rendering context"
+    )]
     fn type_matches_in_module(
         &mut self,
         module: &Path,
@@ -1303,6 +1332,10 @@ impl TsExportResolver {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn ts_owner_aliases(
     path: &Path,
     content: &str,
@@ -1348,7 +1381,10 @@ fn ts_owner_aliases(
         };
         if let (Some(start), Some(end)) = (statement_text.find('{'), statement_text.find('}')) {
             for entry in statement_text[start + 1..end].split(',') {
-                let entry = entry.trim().strip_prefix("type ").unwrap_or(entry.trim());
+                let entry = entry
+                    .trim()
+                    .strip_prefix("type ")
+                    .unwrap_or_else(|| entry.trim());
                 let mut words = entry.split_whitespace();
                 let Some(imported_name) = words.next() else {
                     continue;
@@ -1814,6 +1850,10 @@ fn slice_body(content: &str, start_line: u32, end_line: u32, max_lines: usize) -
 /// Sections are skipped when empty. Pre-truncation totals are surfaced in the
 /// section heading when capping happened (e.g. `## callers (5 of 23)`).
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 pub fn format_grok(result: &GrokResult, scope: &Path) -> String {
     let mut out = String::new();
     let target_rel = display_rel(&result.target.path, scope);
@@ -2064,11 +2104,8 @@ fn collect_siblings(entries: &[OutlineEntry], target: &ResolvedTarget) -> Vec<Si
             .any(|c| c.start_line == target.start_line && c.name == target.name)
     });
 
-    let candidates: Vec<&OutlineEntry> = if let Some(p) = parent {
-        p.children.iter().collect()
-    } else {
-        entries.iter().collect()
-    };
+    let candidates: Vec<&OutlineEntry> =
+        parent.map_or_else(|| entries.iter().collect(), |p| p.children.iter().collect());
 
     let mut out: Vec<SiblingEntry> = candidates
         .into_iter()
@@ -2486,7 +2523,11 @@ mod tests {
             "@Injectable()\nexport class Service { method() {} }\n",
         );
         let result = search_symbol_raw("Service", tmp.path(), None, false).unwrap();
-        let definitions: Vec<_> = result.matches.iter().filter(|m| m.is_definition).collect();
+        let definitions: Vec<_> = result
+            .matches
+            .iter()
+            .filter(|m| m.is_definition && m.def_weight > 30)
+            .collect();
         assert_eq!(definitions.len(), 1, "{definitions:?}");
         let (target, _, _) = resolve_with_source("Service", tmp.path()).unwrap();
         assert_eq!(target.other_def_count, 0);
@@ -2504,7 +2545,11 @@ mod tests {
                 write_fixture(tmp.path(), &format!("service.{extension}"), source);
                 let result = search_symbol_raw("Service", tmp.path(), None, false).unwrap();
                 assert_eq!(
-                    result.matches.iter().filter(|m| m.is_definition).count(),
+                    result
+                        .matches
+                        .iter()
+                        .filter(|m| m.is_definition && m.def_weight > 30)
+                        .count(),
                     1,
                     "{extension}: {source}\n{result:?}"
                 );
@@ -2610,6 +2655,7 @@ mod tests {
 
     fn make_entry(kind: OutlineKind, name: &str, start: u32, end: u32) -> OutlineEntry {
         OutlineEntry {
+            local_name: None,
             kind,
             name: name.to_string(),
             start_line: start,
@@ -3437,7 +3483,7 @@ mod tests {
         fs::write(&path, b"fn alpha() {}\n\x00\x01\x02").unwrap();
         let err = resolve_by_name("alpha", tmp.path(), false).unwrap_err();
         match err {
-            TilthError::InvalidQuery { query, .. } => assert_eq!(query, "alpha"),
+            TilthError::NotFound { path, .. } => assert_eq!(path, Path::new("alpha")),
             other => panic!("expected InvalidQuery, got {other}"),
         }
     }

@@ -3,7 +3,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::TilthError;
@@ -25,6 +24,7 @@ const MAX_LOCAL_DEPENDENCIES: usize = 8;
 
 /// Result of a full dependency analysis for a single file.
 pub struct DepsResult {
+    pub skipped_large: Vec<PathBuf>,
     pub target: PathBuf,
     pub uses_local: Vec<LocalDep>,
     pub uses_external: Vec<String>,
@@ -46,6 +46,8 @@ pub struct LocalDep {
 
 /// A file that depends on the target, with symbol-level call detail.
 pub struct Dependent {
+    pub import_lines: Vec<u32>,
+    pub via: Option<PathBuf>,
     pub path: PathBuf,
     /// (`calling_function`, `called_symbol`, `line`) triples.
     pub symbols: Vec<(String, String, u32)>,
@@ -118,19 +120,68 @@ pub fn analyze_deps(
 }
 
 /// Full mode removes analysis limits as well as the formatter's preview limits.
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 pub fn analyze_deps_with_options(
     path: &Path,
     scope: &Path,
     bloom: &crate::index::bloom::BloomFilterCache,
     full: bool,
 ) -> Result<DepsResult, TilthError> {
+    let is_js = matches!(
+        detect_file_type(path),
+        FileType::Code(
+            crate::types::Lang::JavaScript
+                | crate::types::Lang::TypeScript
+                | crate::types::Lang::Tsx
+        )
+    );
+    if !is_js {
+        let config = tilth_core::WalkConfig {
+            respect_gitignore: crate::search::gitignore_config().0,
+            ..tilth_core::WalkConfig::default()
+        };
+        let core =
+            tilth_core::search::deps::analyze_deps_with_options(path, scope, bloom, config, full)?;
+        let complete = core.unsearched.is_empty() && core.skipped_large.is_empty();
+        return Ok(DepsResult {
+            total_dependents: core.used_by.len(),
+            dependents_complete: complete,
+            exported_count: core.exported_count,
+            searched_count: core.exported_count - core.unsearched.len(),
+            target: core.target,
+            skipped_large: core.skipped_large,
+            uses_local: core
+                .uses_local
+                .into_iter()
+                .map(|d| LocalDep {
+                    path: d.path,
+                    symbols: d.symbols,
+                })
+                .collect(),
+            uses_external: core.uses_external,
+            used_by: core
+                .used_by
+                .into_iter()
+                .map(|d| Dependent {
+                    path: d.path,
+                    symbols: d.symbols,
+                    is_test: d.is_test,
+                    import_lines: d.import_lines,
+                    via: d.via,
+                })
+                .collect(),
+        });
+    }
     // Canonicalize for reliable path comparison (callers return absolute paths).
     let path = &path.canonicalize().map_err(|e| TilthError::IoError {
         path: path.to_path_buf(),
         source: e,
     })?;
 
-    let content = fs::read_to_string(path).map_err(|e| TilthError::IoError {
+    let content = crate::read::source::text(path).map_err(|e| TilthError::IoError {
         path: path.clone(),
         source: e,
     })?;
@@ -138,6 +189,7 @@ pub fn analyze_deps_with_options(
     let FileType::Code(lang) = detect_file_type(path) else {
         // Non-code file: return empty deps gracefully.
         return Ok(DepsResult {
+            skipped_large: Vec::new(),
             target: path.clone(),
             uses_local: Vec::new(),
             uses_external: Vec::new(),
@@ -149,17 +201,49 @@ pub fn analyze_deps_with_options(
         });
     };
 
+    if content.is_empty()
+        || std::fs::metadata(path).is_ok_and(|m| m.len() > super::bloom_walk::MAX_FILE_SIZE)
+    {
+        let oversized =
+            std::fs::metadata(path).is_ok_and(|m| m.len() > super::bloom_walk::MAX_FILE_SIZE);
+        return Ok(DepsResult {
+            target: path.clone(),
+            uses_local: Vec::new(),
+            uses_external: Vec::new(),
+            used_by: Vec::new(),
+            total_dependents: 0,
+            dependents_complete: !oversized,
+            exported_count: 0,
+            searched_count: 0,
+            skipped_large: if oversized {
+                vec![path.clone()]
+            } else {
+                Vec::new()
+            },
+        });
+    }
+
     // ── Phase 1: Extract exported symbols ────────────────────────────────────
 
     let entries = get_outline_entries(&content, lang);
 
     let mut all_names: Vec<String> = Vec::new();
     for entry in &entries {
-        // Skip imports and re-export wrappers — they don't define symbols here.
-        if matches!(entry.kind, OutlineKind::Import | OutlineKind::Export) {
-            continue;
+        match entry.kind {
+            OutlineKind::Import => {}
+            OutlineKind::Export => {
+                if entry.signature.is_some()
+                    && !entry.name.is_empty()
+                    && entry
+                        .name
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+                {
+                    all_names.push(entry.name.clone());
+                }
+            }
+            _ => collect_symbol_names(entry, &mut all_names),
         }
-        collect_symbol_names(entry, &mut all_names);
     }
 
     // Deduplicate
@@ -236,7 +320,7 @@ pub fn analyze_deps_with_options(
 
     // ── Phase 3: Reverse dependencies ────────────────────────────────────────
 
-    let mut dependents_complete = true;
+    let mut dependents_complete = searched_count == exported_count;
     let used_by = if searched_count > 0
         || matches!(
             lang,
@@ -299,9 +383,9 @@ pub fn analyze_deps_with_options(
                 caller_match.line,
             ));
         }
-        for importer in importing_files {
-            if importer != *path {
-                by_file.entry(importer).or_default();
+        for importer in &importing_files {
+            if importer != path {
+                by_file.entry(importer.clone()).or_default();
             }
         }
 
@@ -314,6 +398,8 @@ pub fn analyze_deps_with_options(
                 pairs.dedup();
                 let is_test = is_test_file(&dep_path);
                 Dependent {
+                    import_lines: vec![1],
+                    via: None,
                     path: dep_path,
                     symbols: pairs,
                     is_test,
@@ -339,6 +425,7 @@ pub fn analyze_deps_with_options(
     let total_dependents = used_by.len();
 
     Ok(DepsResult {
+        skipped_large: Vec::new(),
         target: path.clone(),
         uses_local,
         uses_external,
@@ -437,6 +524,10 @@ pub fn format_deps(result: &DepsResult, scope: &Path, budget: Option<usize>) -> 
     format_deps_with_options(result, scope, budget, false)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 pub fn format_deps_with_options(
     result: &DepsResult,
     scope: &Path,
@@ -481,6 +572,16 @@ pub fn format_deps_with_options(
         if dep_count == 1 { "" } else { "s" },
     );
 
+    let by_name = result
+        .used_by
+        .iter()
+        .filter(|d| d.import_lines.is_empty())
+        .count();
+    let header = if by_name == 0 {
+        header
+    } else {
+        format!("{header}, {by_name} of them by name only\n\n> By name only: no import of the target was found; the call may reach another definition of the name.")
+    };
     let uses_local_section = format_uses_local(&result.uses_local[..local_limit], scope, true);
     let uses_external_section = format_uses_external(&result.uses_external);
     let used_by_section = format_used_by(&prod_deps, scope, "## Used by");
@@ -495,7 +596,15 @@ pub fn format_deps_with_options(
         String::new()
     };
     if !result.dependents_complete {
-        barrel_note.push_str("\n\n> Reverse search was capped; dependent counts are lower bounds. Use full output to search all symbols and call sites.");
+        barrel_note.push_str("\n\n> Reverse search was capped; dependent counts are lower bounds. Use full output to search all eligible symbols; files over the source size limit remain skipped.");
+    }
+    if let Some(note) = crate::search::skipped_files_note(
+        &result.skipped_large,
+        &format!("a name from `{rel_target}`"),
+        scope,
+    ) {
+        barrel_note.push_str("\n\n> ");
+        barrel_note.push_str(&note);
     }
     let hidden_local = result.uses_local.len() - local_limit;
     if hidden_local > 0 {
@@ -522,10 +631,10 @@ pub fn format_deps_with_options(
         parts.push(uses_external_section.clone());
     }
     if !used_by_section.is_empty() {
-        parts.push(used_by_section.clone());
+        parts.push(used_by_section);
     }
     if !used_by_tests_section.is_empty() {
-        parts.push(used_by_tests_section.clone());
+        parts.push(used_by_tests_section);
     }
     if !barrel_note.is_empty() {
         parts.push(barrel_note.clone());
@@ -653,6 +762,9 @@ fn format_used_by(deps: &[&Dependent], scope: &Path, heading: &str) -> String {
     }
     let mut out = String::from(heading);
     for dep in deps {
+        if let Some(via) = &dep.via {
+            let _ = writeln!(out, "  via {}", crate::format::rel(via, scope));
+        }
         let rel = dep
             .path
             .strip_prefix(scope)
@@ -689,7 +801,10 @@ fn format_used_by(deps: &[&Dependent], scope: &Path, heading: &str) -> String {
 }
 
 /// Apply progressive budget truncation and reassemble the output.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
 fn apply_budget_truncation(
     header: &str,
     uses_local_full: &str,
@@ -701,7 +816,10 @@ fn apply_budget_truncation(
     budget: usize,
 ) -> String {
     // Try progressively degraded versions
-    #[allow(clippy::type_complexity)]
+    #[expect(
+        clippy::type_complexity,
+        reason = "by design: this explicit conversion preserves the existing output contract"
+    )]
     let candidates: &[fn(
         &str,
         &str,
@@ -791,6 +909,7 @@ fn assemble(parts: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn size_limited_reverse_count_is_a_lower_bound() {
@@ -811,8 +930,9 @@ mod tests {
         assert!(!preview.dependents_complete);
         assert!(format_deps(&preview, root.path(), None).contains("at least 0 dependents"));
         let full = analyze_deps_with_options(&target, root.path(), &bloom, true).unwrap();
-        assert_eq!(full.total_dependents, 1);
-        assert!(full.dependents_complete);
+        assert_eq!(full.total_dependents, 0);
+        assert!(!full.dependents_complete);
+        assert_eq!(full.skipped_large.len(), 1);
     }
 
     #[test]

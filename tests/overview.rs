@@ -2,6 +2,10 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     for path in [
@@ -25,6 +29,10 @@ fn fixture() -> tempfile::TempDir {
     dir
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn run(root: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_tilth"))
         .current_dir(root)
@@ -35,6 +43,10 @@ fn run(root: &std::path::Path, args: &[&str]) -> std::process::Output {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn overview_scopes_recursion_and_ignores() {
     let dir = fixture();
     let scope = dir.path().to_str().unwrap();
@@ -121,6 +133,10 @@ fn displayed_directories(output: &str) -> Vec<&str> {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn overview_pages_directories_shallowest_first() {
     let dir = tempfile::tempdir().unwrap();
     let mut expected = vec!["./".to_owned()];
@@ -172,7 +188,7 @@ fn overview_pages_directories_shallowest_first() {
     let empty = run(dir.path(), &["overview", "-r", "--offset", "999"]);
     assert!(empty.status.success());
     let empty = String::from_utf8(empty.stdout).unwrap();
-    assert!(displayed_directories(&empty).is_empty());
+    assert_eq!(displayed_directories(&empty), [] as [&str; 0]);
     assert!(empty.contains("0 shown of 14"), "{empty}");
     assert!(!empty.contains("next page:"));
     assert!(!run(dir.path(), &["overview", "--limit", "0"])
@@ -192,6 +208,10 @@ fn overview_pages_directories_shallowest_first() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn overview_pages_share_one_directory_limit_across_languages() {
     let dir = fixture();
     let result = run(dir.path(), &["overview", "-r", "--limit", "1"]);

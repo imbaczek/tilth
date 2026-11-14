@@ -1,6 +1,10 @@
 use std::process::Command;
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn repeated_sections_work_for_shorthand_and_read_commands() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sample.txt");
@@ -37,6 +41,10 @@ fn repeated_sections_work_for_shorthand_and_read_commands() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn repeated_sections_page_and_reject_excess() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(

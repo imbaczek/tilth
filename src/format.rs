@@ -1,7 +1,41 @@
-use std::fmt::Write;
+use std::fmt::{Display, Write};
 use std::path::Path;
 
 use crate::types::{estimate_tokens, ViewMode};
+
+/// The noun that follows a count of `n`: `one` when `n` is exactly 1 and
+/// `many` otherwise, as in "0 lines", "1 line", "2 lines". In "3 of 5 lines"
+/// or "4→1 line" the noun agrees with the last count.
+pub(crate) fn noun<'a, N: Copy + PartialEq + From<u8>>(
+    n: N,
+    one: &'a str,
+    many: &'a str,
+) -> &'a str {
+    if n == N::from(1) {
+        one
+    } else {
+        many
+    }
+}
+
+/// What a list of `total` items cut to its first `limit` leaves out:
+/// "and 3 more", or `None` when nothing was cut. Every cut list ends with it,
+/// so a reader never takes a shortened list for the whole.
+pub(crate) fn and_more(total: usize, limit: usize) -> Option<String> {
+    (total > limit).then(|| format!("and {} more", total - limit))
+}
+
+/// The first `limit` of `items`, joined with ", ", then [`and_more`] when
+/// the list was cut: "a, b, c, and 4 more".
+pub(crate) fn capped_list(
+    items: impl ExactSizeIterator<Item = impl Display>,
+    limit: usize,
+) -> String {
+    let total = items.len();
+    let mut parts: Vec<String> = items.take(limit).map(|item| item.to_string()).collect();
+    parts.extend(and_more(total, limit));
+    parts.join(", ")
+}
 
 /// Build the standard header line:
 /// `# path/to/file.ts (N lines, ~X.Xk tokens) [mode]`
@@ -10,11 +44,12 @@ pub fn file_header(path: &Path, byte_len: u64, line_count: u32, mode: ViewMode) 
     let token_str = if tokens >= 1000 {
         format!("~{}.{}k tokens", tokens / 1000, (tokens % 1000) / 100)
     } else {
-        format!("~{tokens} tokens")
+        format!("~{tokens} {}", noun(tokens, "token", "tokens"))
     };
     format!(
-        "# {} ({line_count} lines, {token_str}) [{mode}]",
-        path.display()
+        "# {} ({line_count} {}, {token_str}) [{mode}]",
+        path.display(),
+        noun(line_count, "line", "lines")
     )
 }
 
@@ -41,14 +76,19 @@ pub fn search_header(
 ) -> String {
     // When the display cap bit, say so — a bare capped count reads as a
     // complete result and silently under-reports (the #51 bug).
+    let matches = noun(total, "match", "matches");
     let count = if total > shown {
-        format!("{shown} of {total} matches")
+        format!("{shown} of {total} {matches}")
     } else {
-        format!("{total} matches")
+        format!("{total} {matches}")
     };
     let parts = match (defs, usages) {
         (0, _) => count,
-        (d, u) => format!("{count} ({d} definitions, {u} usages)"),
+        (d, u) => format!(
+            "{count} ({d} {}, {u} {})",
+            noun(d, "definition", "definitions"),
+            noun(u, "usage", "usages")
+        ),
     };
     format!("# Search: \"{query}\" in {} — {parts}", scope.display())
 }
@@ -62,6 +102,27 @@ fn format_size(bytes: u64) -> String {
         b if b < MB => format!("{}KB", b / 1024),
         b if b < GB => format!("{}.{}MB", b / MB, (b % MB) * 10 / MB),
         b => format!("{}.{}GB", b / GB, (b % GB) * 10 / GB),
+    }
+}
+
+/// Compact token count for directory rollups, as in `12.3k` and `1.2M`.
+/// The `tilth_list` tree and the codebase map both use it.
+///
+/// The k→M switchover triggers at `999_950` rather than `1_000_000` so values
+/// that would round to `"1000.0k"` under `{:.1}` formatting roll cleanly into
+/// the M tier (`"1.0M"`) instead of producing four-digit k labels.
+pub(crate) fn fmt_tokens(n: u64) -> String {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "by design: display only, rounded to one decimal"
+    )]
+    let f = n as f64;
+    if f >= 999_950.0 {
+        format!("{:.1}M", f / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", f / 1_000.0)
+    } else {
+        n.to_string()
     }
 }
 
@@ -134,6 +195,51 @@ pub(crate) fn rel(path: &Path, scope: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_capped_list_counts_only_what_it_cuts() {
+        assert_eq!(capped_list(["a", "b", "c"].iter(), 2), "a, b, and 1 more");
+        assert_eq!(capped_list(["a", "b"].iter(), 2), "a, b");
+        assert_eq!(capped_list(["a"].iter(), 0), "and 1 more");
+        assert_eq!(capped_list(std::iter::empty::<&str>(), 2), "");
+    }
+
+    #[test]
+    fn counts_of_one_take_the_singular() {
+        let header = file_header(Path::new("a.rs"), 2, 1, ViewMode::Full);
+        assert_eq!(header, "# a.rs (1 line, ~1 token) [full]");
+        let header = file_header(Path::new("a.rs"), 0, 0, ViewMode::Full);
+        assert_eq!(header, "# a.rs (0 lines, ~0 tokens) [full]");
+
+        let search = search_header("q", Path::new("src"), 1, 1, 1, 0);
+        assert_eq!(
+            search,
+            "# Search: \"q\" in src — 1 match (1 definition, 0 usages)"
+        );
+    }
+
+    #[test]
+    fn fmt_tokens_thresholds() {
+        assert_eq!(fmt_tokens(0), "0");
+        assert_eq!(fmt_tokens(999), "999");
+        assert_eq!(fmt_tokens(1_000), "1.0k");
+        assert_eq!(fmt_tokens(12_345), "12.3k");
+        assert_eq!(fmt_tokens(1_000_000), "1.0M");
+        assert_eq!(fmt_tokens(2_500_000), "2.5M");
+    }
+
+    /// Boundary: values that would round to "1000.0k" under `{:.1}`
+    /// formatting must roll over to the M tier instead of producing a
+    /// four-digit k label.
+    #[test]
+    fn fmt_tokens_rolls_over_at_999_950() {
+        // Just below the rollover boundary — still formats as k.
+        assert_eq!(fmt_tokens(999_949), "999.9k");
+        // At and above the boundary — formats as M, not "1000.0k".
+        assert_eq!(fmt_tokens(999_950), "1.0M");
+        assert_eq!(fmt_tokens(999_999), "1.0M");
+        assert_eq!(fmt_tokens(1_499_999), "1.5M");
+    }
 
     #[test]
     fn format_size_covers_every_tier() {

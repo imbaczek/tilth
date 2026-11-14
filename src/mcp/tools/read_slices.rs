@@ -95,10 +95,10 @@ pub(super) fn read(args: &Value, session: &Session, edit: bool) -> Result<String
         let sections: Vec<_> = merged.iter().map(|(a, b)| format!("{a}-{b}")).collect();
         let sections: Vec<_> = sections.iter().map(String::as_str).collect();
         session.record_read(&path);
-        let result = match budget {
-            Some(budget) => crate::read::read_ranges_with_budget(&path, &sections, edit, budget),
-            None => crate::read::read_ranges(&path, &sections, edit),
-        };
+        let result = budget.map_or_else(
+            || crate::read::read_ranges(&path, &sections, edit),
+            |budget| crate::read::read_ranges_with_budget(&path, &sections, edit, budget),
+        );
         match result {
             Ok(body) => {
                 let _ = writeln!(summary, "- {}: {}", path.display(), sections.join(", "));

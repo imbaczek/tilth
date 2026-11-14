@@ -40,7 +40,7 @@ fn expand_glob(
         .skip(1)
         .find(|path| !has_glob(path))
         .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+        .unwrap_or_else(|| Path::new("."));
     let pattern = scope.strip_prefix(root).unwrap_or(scope).to_string_lossy();
     let matcher = globset::GlobBuilder::new(&pattern)
         .literal_separator(true)
@@ -73,7 +73,12 @@ fn expand_glob(
             && entry
                 .file_type()
                 .is_some_and(|kind| kind.is_file() || kind.is_dir())
-            && matcher.is_match(entry.path().strip_prefix(root).unwrap_or(entry.path()))
+            && matcher.is_match(
+                entry
+                    .path()
+                    .strip_prefix(root)
+                    .unwrap_or_else(|_| entry.path()),
+            )
         {
             matches.push(entry.into_path());
             *expanded_paths += 1;
@@ -96,4 +101,13 @@ fn expand_glob(
 
 pub(crate) fn has_glob(path: &Path) -> bool {
     path.to_string_lossy().contains(['*', '?', '[', '{'])
+}
+
+/// Absolute form for compatibility APIs that receive a relative path without a root.
+pub(crate) fn absolute_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_owned()
+    } else {
+        crate::config::launch_dir().map_or_else(|_| path.to_owned(), |root| root.join(path))
+    }
 }

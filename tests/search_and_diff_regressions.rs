@@ -6,6 +6,10 @@ use std::process::Command;
 use tilth::cache::OutlineCache;
 
 #[test]
+#[expect(
+    clippy::format_collect,
+    reason = "by design: the fixture generator favors a readable source template over allocation tuning"
+)]
 fn callers_disclose_the_display_cap() {
     let dir = tempfile::tempdir().unwrap();
     let source: String = (0..12)
@@ -54,6 +58,10 @@ fn repo_search_finds_a_method_inside_an_inline_module() {
     );
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn git(root: &Path, args: &[&str]) {
     let result = Command::new("git")
         .current_dir(root)

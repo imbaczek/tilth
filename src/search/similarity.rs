@@ -135,7 +135,10 @@ fn inventory(scopes: &[PathBuf], glob: Option<&str>, options: Options) -> Option
 }
 
 // Counts describe in-memory strings or bounded search work; f64 precision is sufficient for ranking.
-#[allow(clippy::cast_precision_loss)]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "by design: these floats are bounded display and similarity calculations"
+)]
 fn normalized_osa(query: &str, candidate: &str) -> f64 {
     let length = query.chars().count().max(candidate.chars().count());
     if length == 0 {
@@ -156,7 +159,14 @@ struct FilenameScan {
 /// Compare names from the ignore-aware walk without opening or parsing files.
 /// Physical aliases retain their best observed spelling; ties are deterministic.
 // Counts describe in-memory strings or bounded search work; f64 precision is sufficient for ranking.
-#[allow(clippy::cast_precision_loss)]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "by design: these floats are bounded display and similarity calculations"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn filename_suggestions(
     query: &str,
     scopes: &[PathBuf],
@@ -177,7 +187,7 @@ fn filename_suggestions(
             return (Vec::new(), true, false);
         };
         let root = if scope.is_file() {
-            scope.parent().unwrap_or(Path::new("."))
+            scope.parent().unwrap_or_else(|| Path::new("."))
         } else {
             scope.as_path()
         };
@@ -187,7 +197,7 @@ fn filename_suggestions(
             let absolute_root = if root.is_absolute() {
                 root.to_path_buf()
             } else {
-                match std::env::current_dir() {
+                match crate::config::launch_dir() {
                     Ok(cwd) => cwd.join(root),
                     Err(_) => return (Vec::new(), true, false),
                 }
@@ -320,7 +330,10 @@ fn word_char(c: char) -> bool {
 /// Find the closest substring using OSA dynamic programming with free prefix.
 /// Work is bounded across the entire request; aborting is disclosed to callers.
 // Counts describe in-memory strings or bounded search work; f64 precision is sufficient for ranking.
-#[allow(clippy::cast_precision_loss)]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "by design: these floats are bounded display and similarity calculations"
+)]
 fn best_substring(
     query: &[char],
     line: &str,
@@ -396,6 +409,14 @@ fn best_substring(
 
 /// Return a stable page of suggestions or a scan notice, or `None` if no suggestion is useful.
 /// A work cap is reported rather than treating a partial scan as complete.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn suggest(
     query: &str,
     kind: &str,
@@ -415,12 +436,10 @@ fn suggest(
     let filename_ids: Result<HashSet<_>, _> =
         results.iter().map(|hit| hit.path.canonicalize()).collect();
     let mut content_problem = None;
-    let filename_ids = if let Ok(ids) = filename_ids {
-        ids
-    } else {
+    let filename_ids = filename_ids.unwrap_or_else(|_| {
         content_problem = Some("Content similarity skipped: a filename changed during the search.");
         HashSet::new()
-    };
+    });
     let query_chars: Vec<char> = query.chars().collect();
     let mut scores = HashMap::new();
     let mut work = 0usize;
@@ -451,7 +470,7 @@ fn suggest(
         {
             continue;
         }
-        let Ok(bytes) = std::fs::read(path) else {
+        let Ok(bytes) = tilth_core::source::read(path) else {
             content_problem = Some("Content similarity skipped: a file could not be read.");
             break;
         };
@@ -539,20 +558,26 @@ fn suggest(
     });
     let rows: Vec<_> = results
         .iter()
-        .map(|hit| match hit.line {
-            Some(line) => format!(
-                "{}:{}  similarity {:.3}  candidate {:?}",
-                hit.path.display(),
-                line,
-                hit.score,
-                hit.candidate
-            ),
-            None => format!(
-                "{}  [filename] similarity {:.3}  candidate {:?}",
-                hit.path.display(),
-                hit.score,
-                hit.candidate
-            ),
+        .map(|hit| {
+            hit.line.map_or_else(
+                || {
+                    format!(
+                        "{}  [filename] similarity {:.3}  candidate {:?}",
+                        hit.path.display(),
+                        hit.score,
+                        hit.candidate
+                    )
+                },
+                |line| {
+                    format!(
+                        "{}:{}  similarity {:.3}  candidate {:?}",
+                        hit.path.display(),
+                        line,
+                        hit.score,
+                        hit.candidate
+                    )
+                },
+            )
         })
         .collect();
     let mut header = format!("# Similar suggestions for {query:?}");
@@ -614,7 +639,14 @@ fn finish_with_token_footer(output: &str, budget: Option<u64>) -> String {
 /// Candidate frequencies count lines, not occurrences, and large result sets use
 /// a deterministic capped sample while retaining the complete search totals.
 // Counts describe in-memory strings or bounded search work; f64 precision is sufficient for ranking.
-#[allow(clippy::cast_precision_loss)]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "by design: these floats are bounded display and similarity calculations"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn substring_suggestions(
     query: &str,
     scopes: &[PathBuf],
@@ -754,6 +786,10 @@ fn substring_suggestions(
 /// Append suggestions only when the complete exact result for that query is zero.
 /// Raw search APIs and projections stay exact. A second, uncapped exact check
 /// prevents an empty requested page from being mistaken for a zero-hit search.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
 pub(crate) fn append(
     base: String,
     queries: &[&str],

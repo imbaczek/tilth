@@ -1,30 +1,19 @@
-#![warn(clippy::pedantic)]
-#![allow(
-    clippy::cast_possible_truncation,  // line numbers as u32, token counts — we target 64-bit
-    clippy::cast_sign_loss,            // same
-    clippy::cast_possible_wrap,        // u32→i32 for tree-sitter APIs
-    clippy::module_name_repetitions,   // Rust naming conventions
-    clippy::similar_names,             // common in parser/search code
-    clippy::too_many_lines,            // crate-wide to cover find_definitions in src/search/symbol.rs;
-                                       // narrow to a per-function allow once a refactor shrinks that file
-    clippy::too_many_arguments,        // internal recursive AST walker
-    clippy::unnecessary_wraps,         // Result return for API consistency
-    clippy::struct_excessive_bools,    // CLI struct derives clap
-    clippy::missing_errors_doc,        // internal pub(crate) fns don't need error docs
-    clippy::missing_panics_doc,        // same
-)]
+#![forbid(unsafe_code)]
 
 pub(crate) mod budget;
-pub mod cache;
+pub use tilth_core::cache;
 pub(crate) mod classify;
+pub mod config;
+pub mod diag;
 pub mod diff;
 pub(crate) mod edit;
 pub(crate) mod edit_parse_check;
 pub mod error;
 pub(crate) mod format;
-pub mod index;
+pub(crate) mod git;
+pub use tilth_core::index;
 pub mod install;
-pub(crate) mod lang;
+pub(crate) use tilth_core::lang;
 mod listing;
 pub mod map;
 pub mod mcp;
@@ -79,6 +68,10 @@ pub fn apply_output_budget(output: &str, budget_tokens: u64) -> String {
 
 /// Add approximate suggestions to an otherwise complete zero-hit CLI search.
 /// This wrapper intentionally leaves raw searches and relationship tools exact.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
 pub fn append_cli_similarity(
     result: Result<String, TilthError>,
     query: &str,
@@ -275,6 +268,10 @@ pub fn run_full(
 /// `full` controls full-file display for `FilePath` queries. `cli_full` controls
 /// the search match cap; the CLI derives both from explicit `--full`, regardless
 /// of whether stdout is a terminal.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
 pub fn run_expanded(
     query: &str,
     scope: &Path,
@@ -299,6 +296,10 @@ pub fn run_expanded(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
 pub fn run_expanded_scopes(
     query: &str,
     scopes: &[PathBuf],
@@ -336,6 +337,10 @@ pub fn with_ignored_paging_notice(mut output: String) -> String {
 
 /// Run queries with optional ranked search, directory or Markdown outline pagination.
 /// Other views accept valid paging arguments and report that they are ignored.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
 pub fn run_expanded_scopes_with_listing(
     query: &str,
     scopes: &[PathBuf],
@@ -363,6 +368,10 @@ pub fn run_expanded_scopes_with_listing(
 }
 
 /// Run a query with multiple file sections, in the order requested.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
 pub fn run_expanded_scopes_with_sections(
     query: &str,
     scopes: &[PathBuf],
@@ -512,7 +521,7 @@ pub fn run_grok(target_spec: &str, scope: &Path, full: bool) -> Result<String, T
     } else {
         search::grok::GrokCaps::default()
     };
-    let root = std::env::current_dir().ok();
+    let root = crate::config::launch_dir().ok();
     let result =
         search::grok::grok_with_root(target_spec, scope, &bloom, &session, caps, root.as_deref())?;
     Ok(search::grok::format_grok(&result, scope))
@@ -549,7 +558,7 @@ pub fn run_grok_paginated(
     };
     let section = search::grok::Section::parse(section).map_err(invalid)?;
     let page = page.unwrap_or(listing::Page::new(0, listing::DEFAULT_LIMIT).map_err(invalid)?);
-    let root = std::env::current_dir().ok();
+    let root = crate::config::launch_dir().ok();
     search::grok::section_page(
         target,
         scope,
@@ -564,6 +573,10 @@ pub fn run_grok_paginated(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
 fn run_inner(
     query: &str,
     scope: &Path,
@@ -590,6 +603,14 @@ fn run_inner(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "by design: the compatibility API carries explicit selection and rendering context"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn run_inner_scopes(
     query: &str,
     scopes: &[PathBuf],
@@ -810,12 +831,10 @@ fn run_inner_scopes(
                         read::read_ranges_page(&path, sections, false, page, false)
                     }
                 } else if sections.len() > 1 {
-                    match budget_tokens {
-                        Some(budget) => {
-                            read::read_ranges_with_budget(&path, sections, false, budget)
-                        }
-                        None => read::read_ranges(&path, sections, false),
-                    }
+                    budget_tokens.map_or_else(
+                        || read::read_ranges(&path, sections, false),
+                        |budget| read::read_ranges_with_budget(&path, sections, false, budget),
+                    )
                 } else {
                     read_file_query(
                         &path,
@@ -962,6 +981,10 @@ fn apply_budget(output: String, budget_tokens: Option<u64>) -> String {
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "by design: the branch verifies exactly one failure before popping it"
+)]
 fn finish_scoped_operations(
     query: &str,
     outputs: &[String],
@@ -1139,6 +1162,15 @@ fn format_raw_result_for_scopes(
 }
 
 fn inherit_scope_failures(target: &mut SearchResult, source: &mut SearchResult) {
+    target.skipped_large.append(&mut source.skipped_large);
+    target.skipped_large.sort();
+    target.skipped_large.dedup();
+    if target.skipped_for.is_empty() {
+        target.skipped_for.clone_from(&source.skipped_for);
+    }
+    target.other_owners.append(&mut source.other_owners);
+    target.other_owners.sort();
+    target.other_owners.dedup();
     for failure in source.scope_errors.drain(..) {
         if !target
             .scope_errors
@@ -1148,7 +1180,7 @@ fn inherit_scope_failures(target: &mut SearchResult, source: &mut SearchResult) 
             target.scope_errors.push(failure);
         }
     }
-    if !target.scope_errors.is_empty() {
+    if !target.scope_errors.is_empty() || !target.skipped_large.is_empty() {
         target.count_estimate = crate::types::CountEstimate::Observed {
             count: target.total_found,
         };
@@ -1396,6 +1428,11 @@ mod tests {
     fn concept_phase_error_inheritance_keeps_typed_code_and_lower_bound() {
         let failed = PathBuf::from("/failed");
         let make_result = |query: &str, total_found: usize| SearchResult {
+            code_definitions: 0,
+            skipped_large: Vec::new(),
+            skipped_for: String::new(),
+            other_owners: Vec::new(),
+
             query: query.to_string(),
             scope: PathBuf::from("/"),
             matches: Vec::new(),
@@ -1434,6 +1471,11 @@ mod tests {
         let good = root.path().join("good");
         let failed = root.path().join("failed");
         let result = SearchResult {
+            code_definitions: 0,
+            skipped_large: Vec::new(),
+            skipped_for: String::new(),
+            other_owners: Vec::new(),
+
             query: "missing phrase".to_string(),
             scope: root.path().to_path_buf(),
             matches: Vec::new(),
@@ -1967,7 +2009,7 @@ mod tests {
         symlink(&first, &alias).unwrap();
         let out = run_expanded_scopes(
             "*.rs",
-            &[first.clone(), alias],
+            &[first, alias],
             None,
             None,
             false,
@@ -2114,3 +2156,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod merge_regressions;

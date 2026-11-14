@@ -1,10 +1,28 @@
-use crate::lang::outline::{extract_import_source, outline_language, walk_top_level};
-use crate::types::{Lang, OutlineEntry, OutlineKind};
+use crate::format;
+use tilth_core::imports::{imports_in_tree, Import};
+use tilth_core::lang::outline::{extract_import_source, outline_language, walk_top_level};
+use tilth_core::types::{Lang, OutlineEntry, OutlineKind};
+
+/// What each outline entry shows besides its line range, kind and name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Detail {
+    /// The signature and doc comment too.
+    Full,
+    /// The name alone, one line per entry: the outline that fits a tight
+    /// budget with every symbol still on it.
+    Names,
+}
 
 /// Generate a code outline using tree-sitter. Walks top-level AST nodes,
 /// emitting signatures without bodies.
 #[must_use]
 pub fn outline(content: &str, lang: Lang, max_lines: usize) -> String {
+    outline_with(content, lang, max_lines, Detail::Full)
+}
+
+/// [`outline`] with the entries' `detail`.
+#[must_use]
+pub fn outline_with(content: &str, lang: Lang, max_lines: usize, detail: Detail) -> String {
     let Some(language) = outline_language(lang) else {
         return fallback_outline(content, max_lines);
     };
@@ -21,25 +39,39 @@ pub fn outline(content: &str, lang: Lang, max_lines: usize) -> String {
     let root = tree.root_node();
     let lines: Vec<&str> = content.lines().collect();
     let entries = walk_top_level(root, &lines, lang);
+    let imports = imports_in_tree(root, content, lang);
 
-    format_entries(&entries, &lines, max_lines, lang)
+    format_entries(&entries, &imports, max_lines, lang, detail)
 }
 
 /// Format outline entries into the spec'd output format.
 fn format_entries(
     entries: &[OutlineEntry],
-    _lines: &[&str],
+    imports: &[Import],
     max_lines: usize,
     lang: Lang,
+    detail: Detail,
 ) -> String {
     let mut out = Vec::new();
-    let mut import_groups: Vec<&str> = Vec::new();
+    let mut import_groups: Vec<&OutlineEntry> = Vec::new();
     // Track the start line of the first import in the current group.
     let mut import_group_start: u32 = 1;
+    // The export clause last rendered: its specifiers' entries share it, and
+    // the clause renders once.
+    let mut last_clause: Option<(u32, u32, &str)> = None;
 
     for entry in entries {
         if out.len() >= max_lines {
             break;
+        }
+        if entry.kind == OutlineKind::Export {
+            if let Some(clause) = entry.signature.as_deref() {
+                let key = (entry.start_line, entry.end_line, clause);
+                if last_clause == Some(key) {
+                    continue;
+                }
+                last_clause = Some(key);
+            }
         }
 
         match entry.kind {
@@ -47,13 +79,18 @@ fn format_entries(
                 if import_groups.is_empty() {
                     import_group_start = entry.start_line;
                 }
-                import_groups.push(&entry.name);
+                import_groups.push(entry);
                 continue;
             }
             _ => {
                 // Flush any accumulated imports
                 if !import_groups.is_empty() {
-                    out.push(format_imports(&import_groups, import_group_start, lang));
+                    out.push(format_imports(
+                        &import_groups,
+                        imports,
+                        import_group_start,
+                        lang,
+                    ));
                     import_groups.clear();
                 }
             }
@@ -62,49 +99,79 @@ fn format_entries(
         // Flatten namespace modules — hoist their children to top level
         // so classes inside namespaces show their methods at indent 1.
         if entry.kind == OutlineKind::Module && !entry.children.is_empty() {
-            out.push(format_entry(entry, 0, lang));
+            out.push(format_entry(entry, 0, lang, detail));
             for child in &entry.children {
                 if out.len() >= max_lines {
                     break;
                 }
-                out.push(format_entry(child, 1, lang));
+                out.push(format_entry(child, 1, lang, detail));
                 for grandchild in &child.children {
                     if out.len() >= max_lines {
                         break;
                     }
-                    out.push(format_entry(grandchild, 2, lang));
+                    out.push(format_entry(grandchild, 2, lang, detail));
                 }
             }
         } else {
-            out.push(format_entry(entry, 0, lang));
+            out.push(format_entry(entry, 0, lang, detail));
             for child in &entry.children {
                 if out.len() >= max_lines {
                     break;
                 }
-                out.push(format_entry(child, 1, lang));
+                out.push(format_entry(child, 1, lang, detail));
             }
         }
     }
 
     // Flush trailing imports
     if !import_groups.is_empty() {
-        out.push(format_imports(&import_groups, import_group_start, lang));
+        out.push(format_imports(
+            &import_groups,
+            imports,
+            import_group_start,
+            lang,
+        ));
     }
 
     out.join("\n")
 }
 
-/// Format a collapsed import summary grouped by source with counts.
-/// Spec format: `imports: react(4), express(2), @/lib(3)`
-fn format_imports(imports: &[&str], start: u32, lang: Lang) -> String {
-    let count = imports.len();
+/// The modules an import summary names before it says how many more there are.
+const SOURCES_SHOWN: usize = 5;
 
-    // Extract source modules and count occurrences
+/// Format a collapsed import summary grouped by source with counts.
+/// Spec format: `imports: react(4), express(2), @/lib(3)`, cut to the first
+/// [`SOURCES_SHOWN`] sources by [`format::capped_list`].
+///
+/// Each module a statement names counts once, so a Go block or a Rust group
+/// lists its members. A statement with no module in `imports` (PHP, C# and
+/// the other languages `extract_imports` does not read) counts once, by the
+/// source its own text names.
+fn format_imports(
+    statements: &[&OutlineEntry],
+    imports: &[Import],
+    start: u32,
+    lang: Lang,
+) -> String {
+    let mut named: Vec<String> = Vec::new();
+    for statement in statements {
+        let before = named.len();
+        named.extend(
+            imports
+                .iter()
+                .filter(|i| (statement.start_line..=statement.end_line).contains(&i.start_line))
+                .map(|i| i.source.clone()),
+        );
+        if named.len() == before {
+            named.push(extract_import_source(&statement.name, Some(lang)));
+        }
+    }
+
+    // Count occurrences of each source, in first-seen order
     let mut sources: Vec<String> = Vec::new();
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
 
-    for imp in imports {
-        let source = extract_import_source(imp, Some(lang));
+    for source in named {
         *seen.entry(source.clone()).or_insert(0) += 1;
         if !sources.contains(&source) {
             sources.push(source);
@@ -112,27 +179,16 @@ fn format_imports(imports: &[&str], start: u32, lang: Lang) -> String {
     }
 
     // Format as "source(count)" or just "source" if count is 1
-    let mut parts: Vec<String> = Vec::new();
-    for src in sources.iter().take(5) {
-        let c = seen[src];
-        if c > 1 {
-            parts.push(format!("{src}({c})"));
-        } else {
-            parts.push(src.clone());
-        }
-    }
-
-    let suffix = if count > 5 {
-        format!(", ... ({count} total)")
-    } else {
-        String::new()
-    };
-    let condensed = parts.join(", ");
-    format!("[{start}-]   imports: {condensed}{suffix}")
+    let parts = sources.iter().map(|src| match seen[src] {
+        1 => src.clone(),
+        c => format!("{src}({c})"),
+    });
+    let condensed = format::capped_list(parts, SOURCES_SHOWN);
+    format!("[{start}-]   imports: {condensed}")
 }
 
 /// Format a single outline entry with optional indentation.
-fn format_entry(entry: &OutlineEntry, indent: usize, lang: Lang) -> String {
+fn format_entry(entry: &OutlineEntry, indent: usize, lang: Lang, detail: Detail) -> String {
     let prefix = "  ".repeat(indent);
     let range = if entry.start_line == entry.end_line {
         format!("[{}]", entry.start_line)
@@ -180,33 +236,38 @@ fn format_entry(entry: &OutlineEntry, indent: usize, lang: Lang) -> String {
             }
         }
         OutlineKind::Import => "import",
-        OutlineKind::TestSuite => "suite",
-        OutlineKind::TestCase => "test",
     };
 
-    let sig = match &entry.signature {
-        Some(s) => format!("\n{prefix}           {s}"),
-        None => String::new(),
-    };
+    // An export clause renders as written, once for all its specifiers.
+    if let (OutlineKind::Export, Some(clause)) = (entry.kind, &entry.signature) {
+        let rest = clause.strip_prefix("export ").unwrap_or(clause);
+        return format!("{prefix}{range:<12} export {rest}");
+    }
 
-    let doc = match &entry.doc {
-        Some(d) => {
-            let truncated = if d.len() > 60 {
-                format!("{}...", crate::types::truncate_str(d, 57))
-            } else {
-                d.clone()
-            };
-            format!("  // {truncated}")
-        }
-        None => String::new(),
-    };
+    if detail == Detail::Names {
+        return format!("{prefix}{range:<12} {kind_label} {}", entry.name);
+    }
+
+    let sig = entry
+        .signature
+        .as_ref()
+        .map_or_else(String::new, |s| format!("\n{prefix}           {s}"));
+
+    let doc = entry.doc.as_ref().map_or_else(String::new, |d| {
+        let truncated = if d.len() > 60 {
+            format!("{}...", tilth_core::types::truncate_str(d, 57))
+        } else {
+            d.clone()
+        };
+        format!("  // {truncated}")
+    });
 
     format!("{prefix}{range:<12} {kind_label} {}{sig}{doc}", entry.name)
 }
 
-/// Fallback when tree-sitter grammar isn't available.
+/// Fallback when tree-sitter grammar isn't available: the unknown-type view.
 fn fallback_outline(content: &str, _max_lines: usize) -> String {
-    super::fallback::head_tail(content)
+    super::EndsView::Other.outline_of_text(content)
 }
 
 /// Uncapped source-ordered declaration blocks, each retaining its ancestor context.
@@ -230,7 +291,7 @@ pub(crate) fn page_blocks(content: &str, lang: Lang) -> Vec<String> {
     rows.sort_by_key(|(line, depth, _, _)| (*line, *depth));
     rows.into_iter()
         .map(|(_, depth, entry, parents)| {
-            let body = format_entry(entry, depth, lang);
+            let body = format_entry(entry, depth, lang, Detail::Full);
             if parents.is_empty() {
                 body
             } else {
@@ -285,6 +346,120 @@ type UserId = String
         assert!(outline.contains("def load"));
         assert!(outline.contains("def connect"));
         assert!(outline.contains("def create"));
+    }
+
+    /// The import summary names each module a statement imports. Read off
+    /// the statement's first line, a Go block was `(` and a Rust group
+    /// written across lines was its bare prefix.
+    #[test]
+    fn import_summary_names_each_module_of_a_statement() {
+        let go = "package m\n\nimport (\n\t\"fmt\"\n\tx \"example.com/m/core\"\n)\n\nfunc A() {}\n";
+        let outline_go = outline(go, Lang::Go, 1000);
+        assert!(
+            outline_go.contains("[3-]   imports: fmt, example.com/m/core\n"),
+            "{outline_go}"
+        );
+
+        let rust = "use std::{\n    fs,\n    io,\n};\nuse crate::a;\n\nfn f() {}\n";
+        let outline_rust = outline(rust, Lang::Rust, 1000);
+        assert!(
+            outline_rust.contains("[1-]   imports: std::fs, std::io, crate::a\n"),
+            "{outline_rust}"
+        );
+
+        let python = "import os, json\nimport a.b as c\n\ndef f():\n    pass\n";
+        let outline_python = outline(python, Lang::Python, 1000);
+        assert!(
+            outline_python.contains("[1-]   imports: os, json, a.b\n"),
+            "{outline_python}"
+        );
+    }
+
+    /// A Python `from` import is an import: the summary names its module.
+    /// The outline gave the statement no entry, so the summary skipped it.
+    #[test]
+    fn import_summary_names_python_from_imports() {
+        let python = "import os\nfrom collections import OrderedDict\nfrom .local import helper\nfrom __future__ import annotations\n\ndef f():\n    pass\n";
+        let rendered = outline(python, Lang::Python, 1000);
+        assert!(
+            rendered.contains("[1-]   imports: os, collections, .local, __future__\n"),
+            "{rendered}"
+        );
+    }
+
+    /// The summary cuts on modules and ends a cut list with what it left
+    /// out. It cut on statements and counted them, so six imports from three
+    /// modules showed all three and still ended `, ... (6 total)`.
+    #[test]
+    fn import_summary_marks_only_a_cut_list_of_modules() {
+        let summary = |imports: &[&str]| {
+            let python = format!("{}\n\ndef g():\n    pass\n", imports.join("\n"));
+            let rendered = outline(&python, Lang::Python, 1000);
+            rendered.lines().next().unwrap_or_default().to_string()
+        };
+
+        let three_modules = [
+            "from x import a",
+            "from x import b",
+            "from y import c",
+            "from y import d",
+            "from z import e",
+            "from z import f",
+        ];
+        assert_eq!(summary(&three_modules), "[1-]   imports: x(2), y(2), z(2)");
+
+        let at_cap = ["import a", "import b", "import c", "import d", "import e"];
+        assert_eq!(summary(&at_cap), "[1-]   imports: a, b, c, d, e");
+
+        let one_over = [&at_cap[..], &["import f"]].concat();
+        assert_eq!(
+            summary(&one_over),
+            "[1-]   imports: a, b, c, d, e, and 1 more"
+        );
+    }
+
+    /// PHP, C# and Swift summaries name each module a statement imports,
+    /// without its alias. Read off the statement's text, a PHP group was its
+    /// bare prefix and an alias stayed on the source.
+    #[test]
+    fn import_summary_reads_php_csharp_and_swift_from_the_tree() {
+        let php = "<?php\nuse App\\Models\\{User, Post};\nuse Foo\\Bar as Baz;\n\nclass A {}\n";
+        let rendered = outline(php, Lang::Php, 1000);
+        assert!(
+            rendered.contains("imports: App\\Models\\User, App\\Models\\Post, Foo\\Bar\n"),
+            "{rendered}"
+        );
+        let csharp = "using System;\nusing Json = Newtonsoft.Json;\n\nclass A {}\n";
+        let rendered = outline(csharp, Lang::CSharp, 1000);
+        assert!(
+            rendered.contains("imports: System, Newtonsoft.Json\n"),
+            "{rendered}"
+        );
+        let swift = "import Foundation\nimport struct Foo.Bar\n\nclass A {}\n";
+        let rendered = outline(swift, Lang::Swift, 1000);
+        assert!(
+            rendered.contains("imports: Foundation, Foo.Bar\n"),
+            "{rendered}"
+        );
+    }
+
+    /// An export clause renders as one line, the clause as written. Read off
+    /// its first line, a clause written across lines was `export {`.
+    #[test]
+    fn export_clause_renders_once_as_written() {
+        let ts = "function readPlan() {}\nexport { readPlan as parsePlan, readNode };\nexport {\n  a,\n  b as c,\n} from \"./y\";\n";
+        for lang in [Lang::TypeScript, Lang::JavaScript] {
+            let rendered = outline(ts, lang, 1000);
+            let lines: Vec<&str> = rendered.lines().collect();
+            assert_eq!(
+                lines[2..],
+                [
+                    "[2]          export { readPlan as parsePlan, readNode };",
+                    "[3-6]        export { a, b as c, } from \"./y\";",
+                ],
+                "{lang:?}:\n{rendered}"
+            );
+        }
     }
 
     #[test]

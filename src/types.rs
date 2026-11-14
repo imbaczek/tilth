@@ -20,54 +20,7 @@ pub enum QueryType {
     Fallthrough(String),
 }
 
-/// Programming language, carried through the type system so downstream
-/// code never re-detects. Adding a language means adding an arm here
-/// and the compiler tells you everywhere else.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Lang {
-    Rust,
-    TypeScript,
-    Tsx,
-    JavaScript,
-    Python,
-    Go,
-    Java,
-    Scala,
-    C,
-    Cpp,
-    Ruby,
-    Php,
-    Swift,
-    Kotlin,
-    CSharp,
-    Elixir,
-    CommonLisp,
-    Bash,
-    Dockerfile,
-    Make,
-}
-
-impl Lang {
-    /// Returns `true` if the language uses `'` for lifetime ticks (`'a`,
-    /// `'static`) rather than as a string/char delimiter.
-    ///
-    /// Lexers that scan `'` must disambiguate a lifetime from a single-quoted
-    /// literal; only Rust needs the lifetime branch.
-    pub(crate) fn has_lifetimes(self) -> bool {
-        crate::lang::spec::spec(self).has_lifetimes
-    }
-}
-
-/// File type as detected by extension. Determines outline strategy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileType {
-    Code(Lang),
-    Markdown,
-    StructuredData,
-    Tabular,
-    Log,
-    Other,
-}
+pub use tilth_core::types::{FileType, Lang, OutlineEntry, OutlineKind};
 
 /// What the output contains — shown in the header bracket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,18 +29,9 @@ pub enum ViewMode {
     Outline,
     Signature,
     Keys,
-    // Reserved/roadmap: planned head+tail view mode, not yet wired.
-    #[allow(dead_code)]
-    HeadTail,
     Empty,
     Generated,
     Minified,
-    // Reserved/roadmap: binary file view variant, not yet wired.
-    #[allow(dead_code)]
-    Binary,
-    // Reserved/roadmap: error view variant, not yet wired.
-    #[allow(dead_code)]
-    Error,
     Section,
     Stripped,
 }
@@ -99,12 +43,9 @@ impl std::fmt::Display for ViewMode {
             Self::Outline => write!(f, "outline"),
             Self::Signature => write!(f, "signature"),
             Self::Keys => write!(f, "keys"),
-            Self::HeadTail => write!(f, "head+tail"),
             Self::Empty => write!(f, "empty"),
             Self::Generated => write!(f, "generated — skipped"),
             Self::Minified => write!(f, "minified — skipped"),
-            Self::Binary => write!(f, "skipped"),
-            Self::Error => write!(f, "error"),
             Self::Section => write!(f, "section"),
             Self::Stripped => write!(f, "stripped"),
         }
@@ -136,6 +77,10 @@ pub struct Match {
 /// Assembled search results before formatting.
 #[derive(Debug)]
 pub struct SearchResult {
+    pub code_definitions: usize,
+    pub skipped_large: Vec<PathBuf>,
+    pub skipped_for: String,
+    pub other_owners: Vec<OtherOwner>,
     pub query: String,
     pub scope: PathBuf,
     pub matches: Vec<Match>,
@@ -172,11 +117,7 @@ pub struct FileTotals {
     pub tests: usize,
 }
 
-#[derive(Debug)]
-pub struct ScopeError {
-    pub scope: PathBuf,
-    pub error: crate::error::TilthError,
-}
+pub use tilth_core::types::ScopeError;
 
 /// Pre-cap counts per subfacet. Defaults to all-zero for callers that don't
 /// facet (`content::search`, `regex` paths) — the renderer renders a bare
@@ -190,56 +131,7 @@ pub struct FacetTotals {
     pub usages_cross: usize,
 }
 
-/// A single entry in a code outline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SignatureEnd {
-    /// 1-based source line where the declaration ends.
-    pub line: u32,
-    /// Exclusive byte column on that line.
-    pub column: usize,
-}
-
-#[derive(Debug)]
-pub struct OutlineEntry {
-    pub kind: OutlineKind,
-    pub name: String,
-    pub start_line: u32,
-    pub end_line: u32,
-    pub signature: Option<String>,
-    pub signature_end: Option<SignatureEnd>,
-    pub children: Vec<OutlineEntry>,
-    pub doc: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum OutlineKind {
-    Import,
-    Function,
-    Class,
-    Struct,
-    Interface,
-    TypeAlias,
-    Enum,
-    Constant,
-    Variable,
-    ImmutableVariable,
-    Export,
-    // Property is constructed in lang/outline.rs (property_declaration nodes).
-    Property,
-    Module,
-    // Reserved/roadmap: no tree-sitter grammar currently emits TestSuite nodes.
-    #[allow(dead_code)]
-    TestSuite,
-    // Reserved/roadmap: no tree-sitter grammar currently emits TestCase nodes.
-    #[allow(dead_code)]
-    TestCase,
-}
-
-/// Detect test files by path patterns.
-pub(crate) fn is_test_file(path: &std::path::Path) -> bool {
-    let s = path.to_string_lossy();
-    s.contains(".test.") || s.contains(".spec.") || s.contains("__tests__/")
-}
+pub(crate) use tilth_core::types::is_test_file;
 
 /// Tokens ≈ bytes / 4. Ceiling division, no float.
 #[must_use]
@@ -255,4 +147,11 @@ pub fn truncate_str(s: &str, max: usize) -> &str {
     } else {
         &s[..s.floor_char_boundary(max)]
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OtherOwner {
+    pub path: PathBuf,
+    pub line: u32,
+    pub owner: Option<String>,
 }

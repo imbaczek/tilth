@@ -1,6 +1,14 @@
 use std::fs;
 use std::process::Command;
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn run(root: &std::path::Path, args: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_tilth"))
         .current_dir(root)
@@ -16,6 +24,10 @@ fn run(root: &std::path::Path, args: &[&str]) -> String {
 }
 
 #[test]
+#[expect(
+    clippy::format_collect,
+    reason = "by design: the fixture generator favors a readable source template over allocation tuning"
+)]
 fn negative_offsets_select_from_end_and_continue_forward() {
     let dir = tempfile::tempdir().unwrap();
     let source = (1..=30)
@@ -54,6 +66,10 @@ fn negative_offsets_select_from_end_and_continue_forward() {
 }
 
 #[test]
+#[expect(
+    clippy::format_collect,
+    reason = "by design: the fixture generator favors a readable source template over allocation tuning"
+)]
 fn negative_search_offsets_use_the_complete_ranked_set() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
@@ -74,6 +90,10 @@ fn negative_search_offsets_use_the_complete_ranked_set() {
 }
 
 #[test]
+#[expect(
+    clippy::format_collect,
+    reason = "by design: the fixture generator favors a readable source template over allocation tuning"
+)]
 fn mcp_negative_offsets_apply_independently_to_batch_paths() {
     use std::io::Write;
     use std::process::Stdio;

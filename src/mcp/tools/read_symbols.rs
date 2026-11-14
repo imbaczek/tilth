@@ -6,6 +6,10 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 pub(super) fn read(
     args: &Value,
     cache: &OutlineCache,
@@ -69,7 +73,14 @@ pub(super) fn read(
             continue;
         }
         session.record_read(&path);
-        if let Some(parsed) = cache.get_or_parse(&path) {
+        let parsed = if crate::read::source::active() {
+            crate::read::source::text(&path)
+                .ok()
+                .and_then(|content| OutlineCache::parse_content(&path, content))
+        } else {
+            cache.get_or_parse(&path)
+        };
+        if let Some(parsed) = parsed {
             if parsed.tree.root_node().has_error() {
                 crate::read::source::mark_incomplete();
                 notices.push(format!(
@@ -228,5 +239,33 @@ mod tests {
         )
         .unwrap();
         assert!(out.contains("cannot index symbols"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    #[test]
+    fn symbol_reads_use_captured_bytes_after_an_in_place_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lib.rs");
+        std::fs::write(&path, "fn old() {}\n").unwrap();
+        let cache = OutlineCache::new();
+        let session = Session::new();
+        cache.get_or_parse(&path).unwrap();
+        let (output, complete) = crate::read::source::with_snapshot(|| {
+            crate::read::source::bytes(&path).unwrap();
+            std::fs::write(&path, "fn replacement() {}\n").unwrap();
+            read(
+                &serde_json::json!({"path":path,"symbols":["old"]}),
+                &cache,
+                &session,
+                false,
+            )
+            .unwrap()
+        });
+        assert!(complete);
+        assert!(output.contains("fn old()"), "{output}");
+        assert!(!output.contains("replacement"), "{output}");
     }
 }

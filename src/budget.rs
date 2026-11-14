@@ -13,6 +13,14 @@ pub fn apply(output: &str, budget: u64) -> String {
     apply_with_reported_budget(output, budget, budget)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
+#[expect(
+    clippy::expect_used,
+    reason = "by design: included scope-error rows always contain their inserted line boundary"
+)]
 pub(crate) fn apply_with_reported_budget(
     output: &str,
     budget: u64,
@@ -159,6 +167,10 @@ pub(crate) fn apply_with_reported_budget(
 
 /// Code outlines have navigational entry rows followed by optional signature
 /// rows. Compact those details before dropping whole entries from the end.
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn apply_outline(output: &str, budget: u64) -> Option<String> {
     use std::fmt::Write as _;
     let header = output.lines().next()?;
@@ -322,7 +334,7 @@ mod tests {
             "{result}"
         );
         assert!(estimate_tokens(result.len() as u64) <= 40);
-        assert!(apply(&input, 0).is_empty());
+        assert_eq!(apply(&input, 0), "");
     }
 
     #[test]

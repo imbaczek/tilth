@@ -2,6 +2,10 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn fixture() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     let status = Command::new("git")
@@ -42,6 +46,10 @@ fn assert_visibility(output: &str, respect: bool) {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+)]
 fn cli_defaults_and_overrides_apply_to_filesystem_walks() {
     let root = fixture();
     for (query, mode) in [
@@ -133,6 +141,10 @@ struct Mcp {
 }
 
 impl Mcp {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+    )]
     fn start(root: &std::path::Path, env: Option<&str>, flag: Option<&str>) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tilth"));
         command
@@ -161,6 +173,14 @@ impl Mcp {
         }
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
+    )]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "by design: this boundary consumes its input consistently with sibling request helpers"
+    )]
     fn call(&mut self, name: &str, args: serde_json::Value) -> String {
         self.id += 1;
         writeln!(self.input, "{}", serde_json::json!({"jsonrpc":"2.0", "id":self.id, "method":"tools/call", "params":{"name":name,"arguments":args}})).unwrap();

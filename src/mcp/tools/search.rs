@@ -19,6 +19,10 @@ pub(in crate::mcp) fn tool_search(
         .map_err(|error| apply_budget(&error, args.get("budget").and_then(Value::as_u64)))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
+)]
 fn search_inner(
     args: &Value,
     cache: &OutlineCache,
@@ -1342,7 +1346,7 @@ mod tests {
             &Arc::new(BloomFilterCache::new()),
         )
         .unwrap_err();
-        assert!(err.contains("No such file"), "{err}");
+        assert!(err.contains("not a valid directory"), "{err}");
         assert!(!err.contains("[definition]"), "{err}");
     }
 

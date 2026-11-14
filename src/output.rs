@@ -21,9 +21,7 @@ pub fn write_output(writer: &mut impl Write, output: &str) -> io::Result<()> {
 
 /// Diagnostics must not panic when stderr is full or disconnected.
 pub fn diagnostic(message: fmt::Arguments<'_>) {
-    let mut stderr = io::stderr().lock();
-    let _ = writeln!(stderr, "{message}");
-    let _ = stderr.flush();
+    crate::diag::emit(message);
 }
 
 #[cfg(test)]
