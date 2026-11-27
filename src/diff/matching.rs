@@ -62,10 +62,10 @@ fn pair_overloads(
 
     // Pass 1: exact content-hash matches (order-independent).
     for &oi in old_indices {
-        let twin = new_indices
-            .iter()
-            .enumerate()
-            .find(|(slot, &ni)| !new_used[*slot] && old[oi].content_hash == new[ni].content_hash);
+        let twin = new_indices.iter().enumerate().find(|entry| {
+            let (slot, ni) = *entry;
+            !new_used[slot] && old[oi].content_hash == new[*ni].content_hash
+        });
         if let Some((slot, &ni)) = twin {
             new_used[slot] = true;
             pairs.push((oi, ni));

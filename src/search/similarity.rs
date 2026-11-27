@@ -593,16 +593,21 @@ fn suggest(
 }
 
 /// Remove a footer only when the caller knows the base formatter emitted it.
-fn strip_generated_token_footer(output: &mut String) {
-    let Some((body, suffix)) = output.rsplit_once("\n\n(") else {
+pub(crate) fn strip_generated_token_footer(output: &mut String) {
+    let Some((body, suffix)) = output.rsplit_once("\n(") else {
         return;
     };
-    let expected = format!(
-        "{} tokens)",
-        super::format_token_count(crate::types::estimate_tokens(body.len() as u64))
-    );
-    if suffix == expected {
-        output.truncate(body.len());
+    // Multi-target callers add one newline before the footer. The other
+    // search formatters add two.
+    let without_separator = body.strip_suffix('\n').unwrap_or(body);
+    let footer_start = [without_separator.len(), body.len()]
+        .into_iter()
+        .find(|&len| {
+            let tokens = crate::types::estimate_tokens(len as u64);
+            suffix == format!("{} tokens)", super::format_token_count(tokens))
+        });
+    if let Some(start) = footer_start {
+        output.truncate(start);
     }
 }
 
@@ -627,12 +632,17 @@ fn finish_with_token_footer(output: &str, budget: Option<u64>) -> String {
     if crate::types::estimate_tokens((body.len() + final_footer.len()) as u64) <= limit {
         return format!("{body}{final_footer}");
     }
-    let max_bytes = usize::try_from(limit.saturating_mul(4)).unwrap_or(usize::MAX);
+    cap_to_budget(body, limit)
+}
+
+fn cap_to_budget(mut body: String, budget: u64) -> String {
+    let max_bytes = usize::try_from(budget.saturating_mul(4)).unwrap_or(usize::MAX);
     let mut end = max_bytes.min(body.len());
     while !body.is_char_boundary(end) {
         end -= 1;
     }
-    body[..end].to_string()
+    body.truncate(end);
+    body
 }
 
 /// Summarize literal substring hits independently of approximate suggestions.
@@ -895,10 +905,14 @@ pub(crate) fn append(
             appended = true;
         }
     }
-    if appended {
-        finish_with_token_footer(&output, budget)
+    if !appended {
+        return output;
+    }
+    if mcp {
+        let limit = budget.unwrap_or(crate::budget::DEFAULT_BUDGET);
+        cap_to_budget(crate::listing::finish(&output, budget), limit)
     } else {
-        output
+        finish_with_token_footer(&output, budget)
     }
 }
 

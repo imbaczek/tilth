@@ -132,7 +132,7 @@ fn search_inner(
         return Ok(crate::search::paging::apply_final_budget(&result, budget));
     }
 
-    let output = match kind {
+    let mut output = match kind {
         "symbol" => {
             let queries: Vec<&str> = query
                 .split(',')
@@ -254,6 +254,7 @@ fn search_inner(
     }
     .map_err(|e| e.to_string())?;
 
+    crate::search::similarity::strip_generated_token_footer(&mut output);
     let mut result = scope_warning.unwrap_or_default();
     if kind == "callers" {
         result.push_str(&output);
@@ -273,17 +274,7 @@ fn search_inner(
     let page = crate::listing::Page::new(offset, limit)?;
     let result = if scope_complete {
         crate::search::similarity::append(
-            result,
-            &targets,
-            kind,
-            &scopes,
-            context,
-            glob,
-            similarity,
-            page,
-            budget,
-            true,
-            targets.len() == 1,
+            result, &targets, kind, &scopes, context, glob, similarity, page, budget, true, false,
         )
     } else {
         result
@@ -2081,16 +2072,8 @@ mod similarity_footer_tests {
     use super::*;
     use serde_json::json;
 
-    fn assert_footer(output: &str) {
-        let (body, footer) = output.rsplit_once("\n\n(").expect("final token summary");
-        let expected =
-            crate::search::format_token_count(crate::types::estimate_tokens(body.len() as u64));
-        assert_eq!(footer, format!("{expected} tokens)"), "{output}");
-        assert!(!body.contains("\n\n(~"), "{output}");
-    }
-
     #[test]
-    fn mcp_summary_covers_similarity_pages_and_projections() {
+    fn mcp_search_omits_token_footer_from_results_and_suggestions() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("a.rs"),
@@ -2115,9 +2098,12 @@ mod similarity_footer_tests {
             json!({"offset":0,"limit":1}),
             json!({"select":"count"}),
             json!({"budget":60}),
+            json!({"query":"search_collected"}),
+            json!({"query":"search_collected","kind":"callers"}),
+            json!({"query":"search_collected,caller","kind":"callers"}),
         ] {
             let output = run(extra);
-            assert_footer(&output);
+            assert!(!output.contains(" tokens)"), "{output}");
             assert!(!output.contains("End of listing."), "{output}");
             if output.contains("Page or navigation omitted") {
                 assert!(!output.contains("Next page:"), "{output}");
