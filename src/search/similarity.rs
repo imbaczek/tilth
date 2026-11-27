@@ -491,7 +491,7 @@ fn suggest(
         for (line, text) in source.lines().enumerate() {
             let best = if kind == "symbol" {
                 text.split(|c: char| !word_char(c))
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && *s != query)
                     .filter_map(|candidate| {
                         let length = candidate.chars().count().max(query_chars.len());
                         work = work.saturating_add(length.saturating_mul(length));
@@ -507,7 +507,7 @@ fn suggest(
             } else if let Ok(candidate) =
                 best_substring(&query_chars, text, options.threshold, &mut work)
             {
-                candidate.filter(|(_, score)| *score >= options.threshold)
+                candidate.filter(|(_, score)| *score < 1.0 && *score >= options.threshold)
             } else {
                 content_problem = Some(
                     "Content similarity skipped: work limit exceeded; narrow the scope or query.",

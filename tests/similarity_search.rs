@@ -116,6 +116,24 @@ fn compact_and_literal_modes_use_the_same_limits() {
 }
 
 #[test]
+fn exact_text_in_lisp_strings_is_only_reported_as_a_substring_match() {
+    let dir = fixture();
+    std::fs::write(
+        dir.path().join("foreign_keys.lisp"),
+        "(parse-statements \"REFERENCES parent\")\n(parse-statements \"REFERENCES REFRENCES\")\n",
+    )
+    .unwrap();
+    let out = output(dir.path(), &["REFERENCES", "--scope", "foreign_keys.lisp"]);
+    assert!(
+        out.contains("Substring matches for \"REFERENCES\": 2 matching lines"),
+        "{out}"
+    );
+    assert!(out.contains("suggestions 1-1 of 1"), "{out}");
+    assert!(out.contains("candidate \"REFRENCES\""), "{out}");
+    assert!(!out.contains("similarity 1.000"), "{out}");
+}
+
+#[test]
 fn default_scope_accepts_more_than_twenty_files_and_can_be_narrowed() {
     let dir = fixture();
     for n in 0..20 {
