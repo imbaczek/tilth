@@ -385,9 +385,6 @@ Earlier versions of this README carried a cost benchmark. It was measured on v0.
 
 [!["Buy Me A Coffee"](https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png)](https://buymeacoffee.com/jahala)
 
-## License
-
-MIT
 
 ## Fork extensions
 
@@ -444,3 +441,81 @@ and runtime behavior cannot be inferred from a missing static path.
 Directory reads include a short README preview and bounded child-directory
 counts. The recursive overview visits deeper source directories with stable
 pagination. These summaries honor the same ignore rules as searches.
+
+## Bounded call traces
+
+```bash
+tilth trace parse_unified_diff --to parse_hunk_header --depth 5 --scope src/diff
+tilth trace parse_hunk_header --direction callers --depth 3 --scope src/diff --budget 2000
+```
+
+`trace` builds a stateless graph of static syntactic calls within one directory
+scope. It returns a shortest discovered path to `--to`, or a bounded neighborhood
+without it. Endpoints accept function names, qualified names, `name@line`, or
+scope-relative `file:line`. Ambiguity returns candidates rather than picking one.
+For JavaScript and TypeScript, `Class.method` and `Class::method` are equivalent
+trace selectors and both find owner-qualified definitions in symbol search,
+including signature projections. Owner filtering happens before search paging.
+
+MCP exposes `tilth_trace` with `from`, optional `to`, `direction`, `depth`, `scope`,
+`root`, and `budget`. Depth is 1–16 (default 2).
+
+Edges cite source call sites and are resolved by name, not by executing a program
+or running its compiler. A missing path means **no path found within the requested
+depth**, not unreachable. Receiver dispatch, import aliases, external Rust module
+layouts, generated definitions, callbacks, generic method combination, macros,
+reader conditionals, package shadowing of unqualified Lisp operators, and evaluation
+phases can leave gaps or heuristic bindings.
+HTML/Vue template bindings, HTTP routes and cross-language runtime bridges are
+not inferred. Use content projections and batch slices for those sources.
+
+JavaScript/TypeScript member calls retain their receiver. `this` uses lexical class
+context (arrows inherit it; ordinary functions do not), `super` starts at the base
+class, and class calls select static members. Simple constructed/annotated locals,
+class fields and constructor parameter properties provide instance-type evidence.
+Local imports, aliases and unambiguous re-exports can establish class identity when
+their source files are in scope. Unknown receivers, reassigned bindings, compound
+types, accessors and incompatible static/instance targets do not fall back to an
+unrelated method with the same name. Runtime overrides remain heuristic.
+
+Callback bodies have separate, location-distinct trace identities and appear in
+reverse traces. Registration does not create an invocation edge into the callback.
+Named local callables require lexical binding evidence. Constructor calls,
+computed member calls and unsupported immediate/dynamic invocations report their
+own limitations. Receiver module lookup is bounded to 256 steps per call and
+inheritance/import traversal to 16 levels. Package imports whose local source
+cannot be established (including workspace packages without applicable path
+aliases) remain unresolved.
+
+Observed limitations appear ahead of results. A clean, same-file Rust path can
+suppress warnings about unrelated files; path-local parse/binding concerns and
+hard work limits remain visible. Completing the requested depth alone is normal
+and does not trigger a warning. The output budget is independent of scan limits:
+100,000 visited directory entries, 2,000 source files, 64 MiB of source, 30,000
+functions, 50,000 call sites, and 1 MB per parsed file. Narrow the scope when a
+limit prevents a useful result.
+
+### Manual trace checks
+
+These smoke checks record the results from the source trees used before the
+merge. Line numbers can shift in newer checkouts.
+
+| Source | Request (with `tilth trace`) | Observed result |
+| --- | --- | --- |
+| Postgres C | `PostgresMain --to exec_simple_query --scope ../postgres/src/backend/tcop` | Path found at `postgres.c:4943`; C bindings and parser limitations reported. |
+| Postgres Lisp | `parse-statements --to parse-statement --scope ../postgres/src/lisp` | Direct call at `backend/parser/gram.lisp:98`; macro/LOOP and unresolved-call limitations reported. |
+| SBCL Lisp | `update-dfun --to compute-discriminating-function --scope ../sbcl/src/pcl` | Destination ambiguous: generic declaration plus primary and `:around` methods; no invented method chain. |
+| Filebrowser Go | `NewHandler --to getStaticHandlers --scope ../filebrowser/http` | Direct call at `http.go:36`; receiver/callback and by-name limitations reported. |
+| Filebrowser TypeScript | `remove --scope ../filebrowser/frontend/src/api` | Three declarations reported, requiring disambiguation. |
+| Filebrowser TypeScript | `files.ts:68 --to fetchURL --scope ../filebrowser/frontend/src/api` | `remove → resourceAction → fetchURL`, with sites `files.ts:69` and `files.ts:63`. |
+| Filebrowser TypeScript | `post --to upload --scope ../filebrowser/frontend/src/api` | No path: aliased `postTus` is not resolved to `upload`; heuristic/unresolved-call warnings retained. |
+
+Also checked `--select signatures` and `read --symbol` on Postgres C and Filebrowser
+Go, `--select files --kind content --query '@click'` on Vue files, and mixed
+HTML/Vue `read --slice` requests. Vue symbol reads explicitly report unsupported
+indexing. The SBCL definition-indexing corpus audit measures definition coverage;
+it does not establish call-edge or trace recall.
+
+## License
+
+MIT

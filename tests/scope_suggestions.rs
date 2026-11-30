@@ -63,7 +63,7 @@ fn cli_suggests_each_failed_scope_and_preserves_valid_results() {
     clippy::disallowed_methods,
     reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
 )]
-fn cli_all_failed_scopes_exit_three_with_separate_ranked_hints() {
+fn cli_all_failed_scopes_exit_two_with_separate_ranked_hints() {
     let root = fixture();
     for extra in [None, Some("--callers"), Some("--deps")] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tilth"));
@@ -78,7 +78,7 @@ fn cli_all_failed_scopes_exit_three_with_separate_ranked_hints() {
             command.arg(flag);
         }
         let output = command.output().unwrap();
-        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(output.status.code(), Some(2));
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert_eq!(
             stderr.matches("did you mean directories:").count(),
@@ -101,7 +101,7 @@ fn cli_all_failed_scopes_exit_three_with_separate_ranked_hints() {
     clippy::disallowed_methods,
     reason = "by design: fixture helpers fail immediately on setup errors and validate command output as UTF-8"
 )]
-fn cli_single_missing_scope_exits_three_and_intermediate_typo_is_repaired() {
+fn cli_single_missing_scope_exits_two_and_intermediate_typo_is_repaired() {
     let root = fixture();
     let output = Command::new(env!("CARGO_BIN_EXE_tilth"))
         .current_dir(root.path())
@@ -114,7 +114,7 @@ fn cli_single_missing_scope_exits_three_and_intermediate_typo_is_repaired() {
         ])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
         stderr.contains("did you mean directories: \"quant/transformers\""),
@@ -207,7 +207,7 @@ fn map_reports_each_missing_scope_and_parent_relative_hints_are_usable() {
         .args(["extrema", "--scope", "../qunat/transformers"])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
         stderr.contains("did you mean directories: \"../quant/transformers\""),

@@ -124,6 +124,15 @@ Lints live in `[workspace.lints]` in the root `Cargo.toml` (pedantic, a nursery 
 
 CI runs `fmt --all --check`, `clippy --workspace --all-targets -D warnings`, `cargo test --workspace` and the tilth-core publish dry-run on every push/PR.
 
+## Pagination invariants
+
+See [skill pagination](skills/SKILL.md#pagination-and-budget) for units and examples. Collect,
+filter and sort before slicing; preserve unpaged previews. Read batches page
+per path; merged search scopes share a page. Preserve source addresses and
+qualified Grok selectors. Grok sections must not consume body/delegate state.
+Budget the final response including navigation; truncation must suppress
+next-page claims and tell the caller to retry the same offset.
+
 ## Version bumps
 
 `tilth` and `tilth-core` share one version. Update it in `Cargo.toml` (the package version and both `tilth-core` dependency lines), `crates/tilth-core/Cargo.toml` and `npm/package.json`. Tag with `v<version>` on main. `release.yml` refuses a tag that any of these disagree with, and publishes `tilth-core` to crates.io before `tilth`, because the binary depends on it by version.

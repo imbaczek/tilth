@@ -237,7 +237,7 @@ fn glob_scopes_are_stable_deduplicated_and_do_not_widen() {
         .unwrap()
         .contains("[definition]"));
     let missing = cli(root.path(), &["needle", "--scope", "src/missing*.rs"]);
-    assert_eq!(missing.status.code(), Some(3));
+    assert_eq!(missing.status.code(), Some(2));
 }
 
 #[test]
@@ -252,7 +252,7 @@ fn missing_filename_suggestions_are_ranked_thresholded_and_budgeted() {
             fs::write(root.path().join("alpha.rs"), "fn needle() {}\n").unwrap();
         }
         let output = cli(root.path(), &["needle", "--scope", path, "--budget", "100"]);
-        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(output.status.code(), Some(2));
         let error = String::from_utf8(output.stderr).unwrap();
         assert!(error.contains("alpha.rs"), "{error}");
         assert!(!error.contains("beta.rs"), "{error}");
@@ -377,7 +377,7 @@ fn related_missing_file_is_suggested_without_searching_it() {
             "100",
         ],
     );
-    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(output.status.code(), Some(2));
     let text = String::from_utf8(output.stderr).unwrap();
     assert!(
         text.contains("files (lower confidence)") && text.contains("wal.lisp"),

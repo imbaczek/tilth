@@ -287,7 +287,7 @@ mod tests {
         fs::create_dir(root.path().join("existing")).unwrap();
         let missing = root.path().join("exsting");
         let error = crate::error::scope_io_error(&missing, fs::metadata(&missing).unwrap_err());
-        assert_eq!(error.exit_code(), 3);
+        assert_eq!(error.exit_code(), 2);
         assert!(error.to_string().contains("existing"));
         let error = crate::error::scope_io_error(
             &missing,

@@ -1223,4 +1223,74 @@ otherwise safe Rust implementation. Conditional reads use an immutable request
 snapshot above the common source reader, so tag validation and edit anchors do
 not depend on separately reread inputs.
 
+### Compact projections and static traces
+
+`search::projection::run` serves CLI repeated `--query` and MCP `queries` through
+`projected_search`. It deduplicates literal queries and projects before paging:
+files use unique sorted paths (content searches use the file ledger), definitions
+and signatures filter symbol definitions, and count reports totals independently
+of page size. Pages are per query; the final output budget is shared. Compact
+requests do not expand source; skipped work and scope failures remain explicit.
+
+`search/trace/` provides the stateless service behind CLI `trace` and MCP
+`tilth_trace`. Separate phases collect source paths, index declarations, collect
+syntactic calls, resolve names, and traverse the graph. Breadth-first traversal
+returns a shortest discovered destination path or a bounded callers/callees
+neighborhood. Rust bindings and Lisp forms receive dedicated handling, but
+resolution remains heuristic. Parse/extraction/binding concerns and work caps
+are reported; output budget is independent of scan limits. See [Bounded call traces](README.md#bounded-call-traces) for limits and interpretation.
+
+### Exact declaration and slice services
+
+`mcp/tools/read_symbols.rs` resolves each exact selector against all supplied
+files, reports per-selector status, and emits each declaration body once using
+exact source spans. Edit mode preserves complete physical hash lines.
+`mcp/tools/read_slices.rs` validates numeric ranges before reads, groups canonical
+file identities in first-seen order, and sorts/coalesces adjacent or overlapping
+ranges. Both routes exclude ordinary paging, share a final output budget, and
+report file errors alongside successful results.
+
+`crates/tilth-core/src/lang/declarations.rs` shares declaration indexing, exact spans, and complete
+signature extraction between symbol reads and search projections. Headers retain
+multiline parameters and return types without bodies; unavailable or ambiguous
+extraction is explicit. `lang/walk.rs` provides source-ordered named descendant
+traversal with subtree boundaries for declaration and call extraction.
+
+### Pagination across views
+
+`listing.rs::Page` validates positive limits and resolves offsets against the selected records.
+Offsets start at zero. Negative offsets count from the end. Pages
+default to 50 entries, except ranked search/callers (10, or 100 with `full`).
+Explicit limits override defaults; unpaged previews keep their existing behavior.
+
+- `search/paging.rs` slices ranked symbol/content/regex matches after merging
+  and deduplicating scopes. Each comma-separated symbol gets its own page.
+  Callers are filtered/ranked first; CLI and MCP caller scopes page independently.
+  Incomplete scope searches suppress navigation.
+- `read/paging.rs` forces uncapped code declarations or Markdown headings in
+  auto mode, even for small files. Full mode pages physical lines; stripped
+  mode pages retained lines; signature mode pages declarations. Other non-Markdown
+  text falls back to source lines; Markdown keeps headings unless full. Sections concatenate ranges in
+  request order, preserving overlaps and original line numbers and hashes.
+  Batches apply the same page independently per path.
+- Glob pages sort paths and expand selected files. Directories count children.
+  `map::generate_paginated` slices files before rebuilding page-local rollups.
+- Dependencies page the complete analysis: local imports, external imports,
+  production dependents, then test dependents. Each dependent file is one record.
+- `search/grok_paging.rs` selects callers, callees, siblings, or tests with
+  `section`; offset/limit require a section. Callees combine resolved definitions
+  then external names; siblings follow source order. Qualified selectors survive
+  continuation. Section requests do not consume body/delegate expansion state.
+- `diff::diff_paginated` filters before slicing: overview/directory views count
+  files, file detail counts source-ordered symbol/hunk blocks, function detail
+  counts its symbol, and log mode counts commits. Counts/warnings/conflicts are
+  metadata, separate from page entries.
+
+Entry limits and token budgets are independent. `listing::finish` budgets the
+final response including navigation. Truncation removes continuation claims and
+tells the caller to retry the same offset with a smaller limit or larger budget.
+Continuation arguments patch the original request; preserve queries, roots,
+scopes, filters, views, and diff sources. See the
+[page units and examples](skills/SKILL.md#pagination-and-budget).
+
 Integration choices and final verification are recorded in `MERGE_NOTES.md`.

@@ -581,6 +581,7 @@ pub struct GrokResult {
     pub body: String,
     pub callees_internal: Vec<ResolvedCallee>,
     pub callees_external: Vec<String>,
+    pub(crate) oversized_callee_imports: Vec<PathBuf>,
     pub callers: Vec<CallerMatch>,
     pub siblings: Vec<SiblingEntry>,
     pub tests: Vec<TestMatch>,
@@ -653,57 +654,49 @@ fn grok_collect(
         .path
         .canonicalize()
         .unwrap_or_else(|_| target.path.clone());
-    let (resolved, externals) = if section.is_none() || section == Some(Section::Callees) {
-        // --- Callees -----------------------------------------------------------
-        let span = section_owner.as_deref().and_then(|owner| {
-            crate::lang::outline::qualified_declarations(
-                &content,
-                lang,
-                owner,
-                Some(&target.name),
-                true,
-            )
-            .into_iter()
-            .find(|(entry, _)| {
-                entry.start_line == target.start_line && entry.signature == target.signature
-            })
-            .map(|(_, span)| span)
-        });
-        let callee_names = if let Some(span) = span {
-            super::callees::extract_callee_names_in_span(&content, lang, &span)
+    let (resolved, externals, oversized_callee_imports) =
+        if section.is_none() || section == Some(Section::Callees) {
+            // --- Callees -----------------------------------------------------------
+            let span = section_owner.as_deref().and_then(|owner| {
+                crate::lang::outline::qualified_declarations(
+                    &content,
+                    lang,
+                    owner,
+                    Some(&target.name),
+                    true,
+                )
+                .into_iter()
+                .find(|(entry, _)| {
+                    entry.start_line == target.start_line && entry.signature == target.signature
+                })
+                .map(|(_, span)| span)
+            });
+            let callee_names = if let Some(span) = span {
+                super::callees::extract_callee_names_in_span(&content, lang, &span)
+            } else {
+                extract_callee_names(&content, lang, Some((target.start_line, target.end_line)))
+            };
+            let resolved = resolve_callees(&callee_names, &target.path, &content, bloom);
+
+            let resolved_names: HashSet<&str> = resolved.iter().map(|c| c.name.as_str()).collect();
+            let externals: Vec<String> = callee_names
+                .iter()
+                .filter(|n| !resolved_names.contains(n.as_str()))
+                .cloned()
+                .collect();
+
+            let oversized_imports = oversized_imports_holding(&target.path, &content, &externals);
+
+            // The target's own definition is already shown above the relationships.
+            let resolved: Vec<ResolvedCallee> = resolved
+                .into_iter()
+                .filter(|c| !is_self_definition(c, &canonical_target, &target))
+                .collect();
+
+            (resolved, externals, oversized_imports)
         } else {
-            extract_callee_names(&content, lang, Some((target.start_line, target.end_line)))
+            (Vec::new(), Vec::new(), Vec::new())
         };
-        let resolved = resolve_callees(&callee_names, &target.path, &content, bloom);
-
-        let resolved_names: HashSet<&str> = resolved.iter().map(|c| c.name.as_str()).collect();
-        let externals: Vec<String> = callee_names
-            .iter()
-            .filter(|n| !resolved_names.contains(n.as_str()))
-            .cloned()
-            .collect();
-
-        // The target's path may differ from canonical form (symlinks, `../` segments).
-        // The walker hands us canonical absolute paths in match/callee results; we
-        // canonicalize once so the self-reference filter below can compare cleanly.
-        // Fallback to raw target.path is harmless — comparisons will simply never
-        // match, and recursion will surface in the callers section (still correct,
-        // just unfiltered).
-
-        // Drop self-references: a recursive call shows up as a "callee" because the
-        // tree-sitter query matches every call expression, including those pointing
-        // back at the target itself. Keep callers (where recursion is meaningful)
-        // and filter callees (where recursion is just noise about the target's own
-        // identifier appearing in its body).
-        let resolved: Vec<ResolvedCallee> = resolved
-            .into_iter()
-            .filter(|c| !is_self_definition(c, &canonical_target, &target))
-            .collect();
-
-        (resolved, externals)
-    } else {
-        (Vec::new(), Vec::new())
-    };
 
     let total_callees_internal = resolved.len();
     let total_callees_external = externals.len();
@@ -921,6 +914,7 @@ fn grok_collect(
         body,
         callees_internal,
         callees_external,
+        oversized_callee_imports,
         callers,
         siblings,
         tests,
@@ -1954,6 +1948,7 @@ pub fn format_grok(result: &GrokResult, scope: &Path) -> String {
         for ext in &result.callees_external {
             let _ = writeln!(out, "{ext:<20} extern");
         }
+        write_oversized_callee_imports(&mut out, result, scope);
         let shown = result.callees_internal.len() + result.callees_external.len();
         let total = internal_count + external_count;
         if shown < total {
@@ -2034,6 +2029,31 @@ pub fn format_grok(result: &GrokResult, scope: &Path) -> String {
     out
 }
 
+fn oversized_imports_holding(path: &Path, content: &str, names: &[String]) -> Vec<PathBuf> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let words: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut paths: Vec<_> = tilth_core::imports::resolve_related_files_with_content(path, content)
+        .into_iter()
+        .filter(|path| tilth_core::search::callers::oversized_code_holding(path, &words))
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+pub(super) fn write_oversized_callee_imports(out: &mut String, result: &GrokResult, scope: &Path) {
+    let limit_kb = tilth_core::source::MAX_FILE_SIZE / 1000;
+    for path in &result.oversized_callee_imports {
+        let _ = writeln!(
+            out,
+            "> callees may be defined in {} (over {limit_kb} KB, not parsed)",
+            display_rel(path, scope)
+        );
+    }
+}
+
 fn count_label(shown: usize, total: usize) -> String {
     if shown == total {
         total.to_string()
@@ -2083,13 +2103,14 @@ fn is_recursive_call_site(
     canonical_target: &Path,
     target: &ResolvedTarget,
 ) -> bool {
-    // Edge case: a legitimately distinct same-named call site nested inside the
-    // target body (e.g. a recursive closure with the same name) would also be
-    // filtered here. Acceptable tradeoff — true self-recursion is the common case.
     m.path == canonical_target
         && m.line >= target.start_line
         && m.line <= target.end_line
-        && m.calling_function == target.name
+        && (m.calling_function == target.name
+            || (split_qualified(&m.calling_function) == target.name
+                && m.caller_range.is_some_and(|(start, end)| {
+                    start >= target.start_line && end == target.end_line
+                })))
 }
 
 /// Collect siblings of the target: peer methods if the target is a method,
@@ -3810,6 +3831,7 @@ pub fn target() {
             body: String::new(),
             callees_internal: Vec::new(),
             callees_external: Vec::new(),
+            oversized_callee_imports: Vec::new(),
             callers: Vec::new(),
             siblings: Vec::new(),
             tests: Vec::new(),
@@ -3843,6 +3865,7 @@ pub fn target() {
             body: String::new(),
             callees_internal: Vec::new(),
             callees_external: Vec::new(),
+            oversized_callee_imports: Vec::new(),
             callers: Vec::new(),
             siblings: vec![SiblingEntry {
                 name: "peer".into(),

@@ -167,3 +167,17 @@ fn mcp_structured_and_text_tags_validate_fresh_content() {
     let invalid = server.read(json!({"path":path,"tag":true}));
     assert_eq!(invalid["isError"], true);
 }
+
+#[test]
+fn tagged_mcp_read_rejects_invalid_section_on_empty_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("empty.md");
+    std::fs::write(&path, "").unwrap();
+    let mut server = Server::new(dir.path());
+    let result = server.read(json!({"path":path,"section":"toc:0","tag":"always"}));
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(
+        result.to_string().contains("invalid TOC address"),
+        "{result}"
+    );
+}

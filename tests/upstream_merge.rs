@@ -175,3 +175,60 @@ fn ts_dependencies_search_exported_aliases_and_skip_binary_importers() {
     );
     assert!(!output.contains("binary.ts"), "{output}");
 }
+
+#[test]
+fn grok_excludes_recursive_method_callers() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("walker.ts"),
+        "class Walker {\n  walk(n: number): number {\n    return n ? this.walk(n - 1) : 0;\n  }\n}\nexport function start(w: Walker) { return w.walk(3); }\n",
+    )
+    .unwrap();
+    let overview = run(root.path(), &["grok", "Walker.walk"]);
+    assert!(overview.contains("## callers (1)"), "{overview}");
+    for args in [
+        &["grok", "Walker.walk"][..],
+        &["grok", "Walker.walk", "--section", "callers"],
+    ] {
+        let out = run(root.path(), args);
+        assert!(out.contains("in start()"), "{out}");
+        assert!(!out.contains("in Walker.walk()"), "{out}");
+    }
+}
+
+#[test]
+fn grok_preserves_same_named_callers_nested_under_another_owner() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("main.ts"),
+        "class A {\n  run(a: A) {\n    class B {\n      run() { a.run(a); }\n    }\n  }\n}\n",
+    )
+    .unwrap();
+    let out = run(root.path(), &["grok", "A.run", "--section", "callers"]);
+    assert!(out.contains("in B.run()"), "{out}");
+}
+
+#[test]
+fn grok_names_oversized_imports_that_may_define_callees() {
+    let root = tempfile::tempdir().unwrap();
+    let padding = "// padding\n".repeat(tilth_core::source::MAX_FILE_SIZE as usize / 11 + 1);
+    std::fs::write(
+        root.path().join("big.js"),
+        format!("export function bigHelper() {{}}\n{padding}"),
+    )
+    .unwrap();
+    std::fs::write(root.path().join("unused.js"), &padding).unwrap();
+    std::fs::write(
+        root.path().join("main.js"),
+        "import { bigHelper } from './big';\nimport './unused';\nexport function target() { bigHelper(); }\n",
+    )
+    .unwrap();
+    for args in [
+        &["grok", "target"][..],
+        &["grok", "target", "--section", "callees"],
+    ] {
+        let out = run(root.path(), args);
+        assert!(out.contains("callees may be defined in big.js"), "{out}");
+        assert!(!out.contains("unused.js"), "{out}");
+    }
+}

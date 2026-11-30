@@ -56,10 +56,7 @@ fn search_inner(
         kind != "callers" && (args.get("offset").is_some() || args.get("limit").is_some());
     let offset = crate::listing::Page::from_args(args)?.offset;
     let limit = caller_page_argument(args, "limit", if full { 100 } else { 10 }, 1)?;
-    let context_path = args
-        .get("context")
-        .and_then(|v| v.as_str())
-        .map(PathBuf::from);
+    let context_path = search_context(args, root);
     let context = context_path.as_deref();
     let glob = args.get("glob").and_then(|v| v.as_str());
     let budget = args.get("budget").and_then(serde_json::Value::as_u64);
@@ -340,10 +337,8 @@ pub(in crate::mcp) fn projected_search(
         caller_page_argument(args, "limit", if full { 100 } else { 10 }, 1)?,
     )?;
     let budget = args.get("budget").and_then(Value::as_u64);
-    let context = args
-        .get("context")
-        .and_then(Value::as_str)
-        .map(std::path::Path::new);
+    let context_path = search_context(args, root);
+    let context = context_path.as_deref();
     for query in &queries {
         session.record_search(query);
     }
@@ -382,6 +377,18 @@ pub(in crate::mcp) fn projected_search(
         &format!("{}{output}", warning.unwrap_or_default()),
         budget,
     ))
+}
+
+fn search_context(args: &Value, root: Option<&std::path::Path>) -> Option<PathBuf> {
+    let context = std::path::Path::new(args.get("context")?.as_str()?);
+    if context.is_absolute() {
+        return Some(context.to_path_buf());
+    }
+    let base = root
+        .filter(|root| root.is_absolute())
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| crate::config::launch_dir().ok())?;
+    Some(base.join(context))
 }
 
 fn search_callers_scopes(
@@ -2108,6 +2115,42 @@ mod similarity_footer_tests {
             if output.contains("Page or navigation omitted") {
                 assert!(!output.contains("Next page:"), "{output}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    #[test]
+    fn relative_context_ranks_within_the_explicit_root() {
+        let root = tempfile::tempdir().unwrap();
+        for directory in ["a", "b"] {
+            let path = root.path().join(directory);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("m.rs"), "fn needle_context() {}\n").unwrap();
+        }
+        for compact in [false, true] {
+            let mut args = serde_json::json!({
+                "query": "needle_context",
+                "root": root.path(),
+                "context": "b/m.rs",
+                "expand": 0,
+                "limit": 1
+            });
+            if compact {
+                args["select"] = serde_json::json!("definitions");
+            }
+            let out = tool_search(
+                &args,
+                &OutlineCache::new(),
+                &Session::new(),
+                &Arc::new(BloomFilterCache::new()),
+            )
+            .unwrap();
+            assert!(out.contains("b/m.rs"), "{out}");
+            assert!(!out.contains("a/m.rs"), "{out}");
         }
     }
 }

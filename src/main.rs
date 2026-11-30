@@ -653,8 +653,8 @@ fn main() {
                 offset,
                 limit,
             } => {
-                let scope =
-                    cli_scope(scope, FileScopeHint::Directory).unwrap_or_else(|e| usage_exit(&e));
+                let scope = cli_scope(&scope, FileScopeHint::Directory)
+                    .unwrap_or_else(|error| scope_exit(&error));
                 if cli.search.section.len() > 1 {
                     usage_exit("grok accepts one --section");
                 }
@@ -747,8 +747,8 @@ fn main() {
             None
         } else if cli.search.scope.len() == 1 {
             Some(
-                cli_scope(cli.search.scope[0].clone(), FileScopeHint::Directory)
-                    .unwrap_or_else(|e| usage_exit(&e)),
+                cli_scope(&cli.search.scope[0], FileScopeHint::Directory)
+                    .unwrap_or_else(|error| scope_exit(&error)),
             )
         } else {
             tilth::diagnostic!("mcp mode accepts only one --scope");
@@ -1127,21 +1127,32 @@ fn apply_optional_budget(output: String, budget: Option<u64>) -> String {
     }
 }
 
-/// Canonicalize `--scope`, refusing a file the same way the MCP tools do.
-/// A path that does not exist passes through unchanged, as before.
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "by design: this boundary consumes its input consistently with sibling request helpers"
-)]
-fn cli_scope(raw: PathBuf, hint: FileScopeHint) -> Result<PathBuf, String> {
-    let scope = raw.canonicalize().unwrap_or_else(|_| raw.clone());
-    tilth::refuse_file_scope(&raw, &scope, hint)?;
+/// Canonicalize the directory scope and preserve the exit code of filesystem errors.
+fn cli_scope(
+    raw: &std::path::Path,
+    hint: FileScopeHint,
+) -> Result<PathBuf, tilth::error::TilthError> {
+    let scope = raw
+        .canonicalize()
+        .map_err(|source| tilth::error::scope_io_error(raw, source))?;
+    tilth::refuse_file_scope(raw, &scope, hint).map_err(|reason| {
+        tilth::error::TilthError::InvalidQuery {
+            query: raw.display().to_string(),
+            reason,
+        }
+    })?;
     if !scope.is_dir() {
-        return Err(
-            tilth::error::scope_io_error(&scope, std::io::ErrorKind::NotFound.into()).to_string(),
-        );
+        return Err(tilth::error::TilthError::InvalidQuery {
+            query: raw.display().to_string(),
+            reason: "scope must be a directory".into(),
+        });
     }
     Ok(scope)
+}
+
+fn scope_exit(error: &tilth::error::TilthError) -> ! {
+    tilth::diagnostic!("{error}");
+    process::exit(error.exit_code());
 }
 
 /// Report a usage error and exit with the invalid-input code.
@@ -1532,12 +1543,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("x.py");
         std::fs::write(&file, "").unwrap();
-        let err = cli_scope(file, FileScopeHint::Glob).unwrap_err();
+        let err = cli_scope(&file, FileScopeHint::Glob)
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("is a file") && err.contains("glob to its name (\"x.py\")"),
             "unexpected refusal: {err}"
         );
-        let ok = cli_scope(dir.path().to_path_buf(), FileScopeHint::Glob).unwrap();
+        let ok = cli_scope(dir.path(), FileScopeHint::Glob).unwrap();
         assert_eq!(ok, dir.path().canonicalize().unwrap());
     }
 }

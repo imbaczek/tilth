@@ -117,6 +117,7 @@ fn change_of(
         match_confidence,
         old_span: old.map(span),
         new_span: new.map(span),
+        structural_hash: named.structural_hash,
         old_sig: old.and_then(|s| s.entry.signature.clone()),
         new_sig: new.and_then(|s| s.entry.signature.clone()),
         lines: Vec::new(),

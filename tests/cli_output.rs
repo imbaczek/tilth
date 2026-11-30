@@ -152,7 +152,7 @@ fn a_missing_scope_is_refused_on_every_path() {
             .output()
             .expect("run tilth");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(3), "{args:?}: {stderr}");
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
         assert!(
             stderr.contains("scr") && stderr.contains("src") && stderr.contains("scope"),
             "{args:?}: {stderr}"

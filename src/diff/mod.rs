@@ -107,6 +107,7 @@ pub struct SymbolChange {
     pub match_confidence: MatchConfidence,
     pub old_span: Option<Span>,
     pub new_span: Option<Span>,
+    pub(crate) structural_hash: u64,
     pub old_sig: Option<String>,
     pub new_sig: Option<String>,
     /// The patch lines inside this symbol and inside no smaller changed one.
@@ -114,6 +115,10 @@ pub struct SymbolChange {
 }
 
 impl SymbolChange {
+    fn leaf_name(&self) -> &str {
+        self.name.rsplit("::").next().unwrap_or(&self.name)
+    }
+
     /// `Type::method` for a member, the bare name at top level. Two methods
     /// of the same name in different types stay apart.
     #[must_use]
@@ -440,18 +445,15 @@ fn open_side(path: &Path) -> Result<(), TilthError> {
     Ok(())
 }
 
-/// Parse a patch and build one overlay per file, then match moves across
-/// files.
+/// Parse a patch and build one overlay per file.
 fn build_overlays(raw: &str, sides: &Sides, repo: &Path) -> Vec<FileOverlay> {
     let file_diffs = parse::parse_unified_diff(raw);
     // Each FileDiff is independent and `compute_overlay` builds its own
     // tree-sitter parsers, so no shared mutable state crosses workers.
-    let mut overlays: Vec<FileOverlay> = file_diffs
+    file_diffs
         .par_iter()
         .map(|fd| overlay::compute_overlay(fd, sides, repo))
-        .collect();
-    overlay::cross_file_matching(&mut overlays);
-    overlays
+        .collect()
 }
 
 /// Select paths from Git's cheap name/status output before reading patches or blobs.
@@ -514,7 +516,9 @@ fn build_scoped_overlays(
     }) else {
         let raw = run_git_diff(source, sides, repo)?;
         let has_text = !raw.trim().is_empty();
-        return Ok((build_overlays(&raw, sides, repo), None, has_text));
+        let mut files = build_overlays(&raw, sides, repo);
+        overlay::cross_file_matching(&mut files);
+        return Ok((files, None, has_text));
     };
     let paths = scoped_git_paths(source, sides, repo, scope)?;
     if paths.is_empty() {
@@ -934,7 +938,7 @@ fn extend_move_candidates(
         .flat_map(|o| &o.symbol_changes)
         .filter(|c| matches!(c.change, ChangeType::Added | ChangeType::Deleted))
         .filter(|c| !matches!(c.kind, OutlineKind::Import | OutlineKind::Export))
-        .map(|c| c.name.rsplit("::").next().unwrap_or(&c.name).to_string())
+        .map(|change| change.leaf_name().to_string())
         .collect();
     names.sort();
     names.dedup();
@@ -1397,6 +1401,78 @@ mod tests {
             0,
             budget,
         )
+    }
+
+    #[test]
+    fn scoped_move_uses_leaf_name_and_structure() {
+        let dir = setup_test_repo();
+        let old = dir.path().join("src/old.ts");
+        fs::write(
+            &old,
+            "class Old {\n  run() { return 1; }\n}\nfunction unrelated() { return 10; }\n",
+        )
+        .unwrap();
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "-m", "add old declarations"]);
+        fs::write(&old, "// declarations removed\n").unwrap();
+        fs::create_dir(dir.path().join("destination")).unwrap();
+        fs::write(
+            dir.path().join("destination/new.ts"),
+            "class New {\n  run() { return 1; }\n}\nfunction unrelated() { return 99; }\n",
+        )
+        .unwrap();
+        git(dir.path(), &["add", "-A"]);
+
+        let out = run_diff_in(
+            dir.path(),
+            &DiffSource::GitStaged,
+            Some("destination"),
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(
+            out.lines()
+                .any(|line| line.contains("[↦]") && line.contains("New::run")),
+            "{out}"
+        );
+        assert!(
+            out.lines()
+                .any(|line| line.contains("[+]") && line.contains("unrelated")),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn same_owner_move_takes_priority_over_another_owners_method() {
+        let dir = repo_with(&[
+            ("old.ts", "class A {\n  run() { return 1; }\n}\n"),
+            ("other.ts", "class B {\n  stop() {}\n}\n"),
+        ]);
+        write_files(
+            dir.path(),
+            &[
+                ("old.ts", "// moved\n"),
+                ("new.ts", "class A {\n  run() { return 1; }\n}\n"),
+                (
+                    "other.ts",
+                    "class B {\n  stop() {}\n  run() { return 1; }\n}\n",
+                ),
+            ],
+        );
+        git(dir.path(), &["add", "-A"]);
+        let out = diff_at(dir.path(), &DiffSource::GitStaged, None).unwrap();
+        assert!(
+            out.lines()
+                .any(|line| line.contains("[↦]") && line.contains("A::run")),
+            "{out}"
+        );
+        assert!(
+            out.lines()
+                .any(|line| line.contains("[+]") && line.contains("B::run")),
+            "{out}"
+        );
     }
 
     // 1. test_empty_diff

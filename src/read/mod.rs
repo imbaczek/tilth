@@ -112,7 +112,10 @@ pub(crate) fn read_file_snapshot(
 
     // Empty check before mmap — mmap on 0-byte file may fail on some platforms
     if byte_len == 0 {
-        return Ok(format::file_header(path, 0, 0, ViewMode::Empty));
+        if let Some(range) = section {
+            validate_empty_section(range)?;
+        }
+        return Ok(empty_view(path));
     }
 
     // Section param → return those lines verbatim, any size
@@ -503,14 +506,7 @@ fn resolve_range(buf: &[u8], range: &str) -> Result<(usize, usize), TilthError> 
     }
     let sections = heading_sections(buf);
     if let Some(address) = query.strip_prefix("toc:") {
-        if address.split('.').any(|part| {
-            part.is_empty()
-                || !part.bytes().all(|b| b.is_ascii_digit())
-                || part.starts_with('0')
-                || part.parse::<usize>().is_err()
-        }) {
-            return Err(invalid("invalid TOC address: expected toc:1 or toc:1.2 (positive sibling indices, no leading zeros)".into()));
-        }
+        validate_toc_address(range, address)?;
         return sections
             .iter()
             .find(|s| s.address == query)
@@ -1862,16 +1858,13 @@ fn read_file_streamed(
         );
     }
 
-    // An empty file prints its header only, before its section or its
-    // permissions are looked at. So does a pipe, socket or device, which
-    // has no fixed contents.
-    if !meta.is_file() || meta.len() == 0 {
-        return Ok(empty_view(path));
-    }
-
-    // Section param → return those lines verbatim, any size
+    // Section reads validate the selector even for an empty or special file.
     if let Some(range) = section {
         return read_ranges(path, &[range], edit_mode);
+    }
+
+    if !meta.is_file() || meta.len() == 0 {
+        return Ok(empty_view(path));
     }
 
     // From here on, everything describes the file this handle reads: its
@@ -2074,6 +2067,41 @@ struct LineSelector {
     stopped: bool,
 }
 
+fn validate_toc_address(query: &str, address: &str) -> Result<(), TilthError> {
+    if address.split('.').any(|part| {
+        part.is_empty()
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || part.starts_with('0')
+            || part.parse::<usize>().is_err()
+    }) {
+        return Err(TilthError::InvalidQuery {
+            query: query.to_string(),
+            reason: "invalid TOC address: expected toc:1 or toc:1.2 (positive sibling indices, no leading zeros)".into(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_empty_section(range: &str) -> Result<(), TilthError> {
+    let query = range.trim();
+    if let Some(address) = query.strip_prefix("toc:") {
+        return validate_toc_address(range, address);
+    }
+    let numeric = |part: &str| {
+        let part = part.trim();
+        let digits = part.strip_prefix('+').unwrap_or(part);
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    if query
+        .split_once('-')
+        .is_some_and(|(start, end)| numeric(start) && numeric(end))
+        || heading_query(query).is_none()
+    {
+        line_range(range)?;
+    }
+    Ok(())
+}
+
 fn line_range(range: &str) -> Result<(usize, usize), TilthError> {
     parse_range(range).ok_or_else(|| TilthError::InvalidQuery {
         query: range.to_string(),
@@ -2178,8 +2206,8 @@ fn collect_blocks_streamed(
     let Some(mut file) = open_file(path)?.filter(|file| !file.is_empty()) else {
         // Nothing to select from, so every range shows as empty, but a
         // malformed one fails here as it does on any file.
-        for range in ranges.iter().filter(|range| parse_range(range).is_some()) {
-            line_range(range)?;
+        for range in ranges {
+            validate_empty_section(range)?;
         }
         return Ok(None);
     };

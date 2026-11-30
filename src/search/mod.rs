@@ -2577,9 +2577,7 @@ mod tests {
             None,
             false,
         );
-        assert!(
-            matches!(single, Err(TilthError::InvalidQuery { query, .. }) if query == missing.display().to_string())
-        );
+        assert!(matches!(single, Err(TilthError::IoError { path, .. }) if path == missing));
 
         let other_missing = root.path().join("also_missing");
         let all_failed = search_content_raw_scopes(
@@ -2593,11 +2591,11 @@ mod tests {
         );
         assert!(matches!(
             search_symbol_raw("marker", &missing, None, false),
-            Err(TilthError::InvalidQuery { .. })
+            Err(TilthError::IoError { .. })
         ));
         assert!(matches!(
             glob::search("*.rs", &missing),
-            Err(TilthError::InvalidQuery { .. })
+            Err(TilthError::IoError { .. })
         ));
 
         let result = search_content_raw_scopes(

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use tilth_core::lang::detect_file_type_with_content;
@@ -65,76 +65,100 @@ pub(crate) fn compute_overlay(file_diff: &FileDiff, sides: &Sides, repo: &Path) 
     overlay
 }
 
-/// Cross-file move detection: match Deleted symbols in one file with Added
-/// symbols in another by kind and qualified name, so a method moves only
-/// within its own type. Unique pairs become `Moved{old_path}`.
+/// Match structurally identical declarations across files. Prefer the same
+/// owner, then consider renamed owners that were themselves removed and added.
 pub(crate) fn cross_file_matching(overlays: &mut [FileOverlay]) {
-    // Collect all Deleted and Added symbols with their overlay index + change index.
-    let mut deleted: HashMap<(OutlineKind, String), Vec<(usize, usize)>> = HashMap::new();
-    let mut added: HashMap<(OutlineKind, String), Vec<(usize, usize)>> = HashMap::new();
+    let matched = match_moves(overlays, false, &HashSet::new());
+    match_moves(overlays, true, &matched);
+}
 
-    for (oi, overlay) in overlays.iter().enumerate() {
-        for (ci, change) in overlay.symbol_changes.iter().enumerate() {
-            match &change.change {
-                ChangeType::Deleted => {
-                    deleted
-                        .entry((change.kind, change.qualified_name()))
-                        .or_default()
-                        .push((oi, ci));
-                }
-                ChangeType::Added => {
-                    added
-                        .entry((change.kind, change.qualified_name()))
-                        .or_default()
-                        .push((oi, ci));
-                }
-                _ => {}
+type ChangeLocation = (usize, usize);
+
+fn match_moves(
+    overlays: &mut [FileOverlay],
+    renamed_owners: bool,
+    excluded: &HashSet<ChangeLocation>,
+) -> HashSet<ChangeLocation> {
+    type MoveKey<'a> = (OutlineKind, &'a str, &'a str, u64);
+    let mut deleted: HashMap<MoveKey<'_>, Vec<ChangeLocation>> = HashMap::new();
+    let mut added: HashMap<MoveKey<'_>, Vec<ChangeLocation>> = HashMap::new();
+
+    for (file, overlay) in overlays.iter().enumerate() {
+        let mut removed_owners = HashSet::new();
+        let mut added_owners = HashSet::new();
+        if renamed_owners {
+            for change in &overlay.symbol_changes {
+                match change.change {
+                    ChangeType::Deleted => removed_owners.insert(change.qualified_name()),
+                    ChangeType::Added => added_owners.insert(change.qualified_name()),
+                    _ => continue,
+                };
             }
         }
-    }
-
-    // Collect mutations: (overlay_idx, change_idx, new_change_type, new_confidence)
-    let mut mutations: Vec<(usize, usize, ChangeType, MatchConfidence)> = Vec::new();
-
-    for (key, del_locs) in &deleted {
-        if let Some(add_locs) = added.get(key) {
-            if del_locs.len() == 1 && add_locs.len() == 1 {
-                let (del_oi, del_ci) = del_locs[0];
-                let (add_oi, add_ci) = add_locs[0];
-                // Must be in different files to be a cross-file move.
-                if del_oi != add_oi {
-                    let old_path = overlays[del_oi].path.clone();
-                    mutations.push((
-                        add_oi,
-                        add_ci,
-                        ChangeType::Moved {
-                            old_path: old_path.clone(),
-                        },
-                        MatchConfidence::Exact,
-                    ));
-                    // Mark the deleted side as Moved too (so formatter can show it).
-                    mutations.push((
-                        del_oi,
-                        del_ci,
-                        ChangeType::Moved { old_path },
-                        MatchConfidence::Exact,
-                    ));
-                }
+        for (index, change) in overlay.symbol_changes.iter().enumerate() {
+            let (candidates, owners) = match change.change {
+                ChangeType::Deleted => (&mut deleted, &removed_owners),
+                ChangeType::Added => (&mut added, &added_owners),
+                _ => continue,
+            };
+            let location = (file, index);
+            if excluded.contains(&location) || (renamed_owners && !owners.contains(&change.parent))
+            {
+                continue;
+            }
+            let (owner, name) = if renamed_owners {
+                ("", change.leaf_name())
             } else {
-                // Ambiguous — multiple candidates.
-                let count = (del_locs.len() + add_locs.len()) as u32;
-                for &(oi, ci) in add_locs {
-                    mutations.push((oi, ci, ChangeType::Added, MatchConfidence::Ambiguous(count)));
-                }
+                (change.parent.as_str(), change.name.as_str())
+            };
+            candidates
+                .entry((change.kind, owner, name, change.structural_hash))
+                .or_default()
+                .push(location);
+        }
+    }
+
+    let mut mutations = Vec::new();
+    let mut matched = HashSet::new();
+    for (key, old) in deleted {
+        let Some(new) = added.get(&key) else {
+            continue;
+        };
+        if let ([(old_file, old_index)], [(new_file, new_index)]) = (old.as_slice(), new.as_slice())
+        {
+            if old_file == new_file {
+                continue;
+            }
+            let old_path = &overlays[*old_file].path;
+            for location in [(*old_file, *old_index), (*new_file, *new_index)] {
+                matched.insert(location);
+                mutations.push((
+                    location,
+                    ChangeType::Moved {
+                        old_path: old_path.clone(),
+                    },
+                    MatchConfidence::Exact,
+                ));
+            }
+        } else {
+            let count = (old.len() + new.len()) as u32;
+            matched.extend(old);
+            for &location in new {
+                matched.insert(location);
+                mutations.push((
+                    location,
+                    ChangeType::Added,
+                    MatchConfidence::Ambiguous(count),
+                ));
             }
         }
     }
 
-    // Each change takes at most one mutation, so their order does not matter.
-    for (oi, ci, change, confidence) in mutations {
-        overlays[oi].symbol_changes[ci].change = change;
-        overlays[oi].symbol_changes[ci].match_confidence = confidence;
+    for ((file, index), change, confidence) in mutations {
+        overlays[file].symbol_changes[index].change = change;
+        overlays[file].symbol_changes[index].match_confidence = confidence;
     }
+    matched
 }
 
 /// Warn when the same symbol has its signature changed in several files.

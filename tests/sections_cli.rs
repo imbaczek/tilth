@@ -84,3 +84,24 @@ fn repeated_sections_page_and_reject_excess() {
     }
     assert!(!cmd.output().unwrap().status.success());
 }
+
+#[test]
+fn empty_file_rejects_invalid_section_selectors() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("empty.md"), "").unwrap();
+    for args in [
+        &["read", "empty.md", "--section", "0-5"][..],
+        &["read", "empty.md", "--section", "+0-5"],
+        &["read", "empty.md", "--section", "Title", "--section", "5-4"],
+        &["read", "empty.md", "--section", "toc:0"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_tilth"))
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(args[args.len() - 1]), "{error}");
+    }
+}

@@ -181,6 +181,10 @@ fn format_page(
         target.start_line,
         target.end_line
     );
+    if section == Section::Callees && !result.oversized_callee_imports.is_empty() {
+        header.push_str("\n\n");
+        super::write_oversized_callee_imports(&mut header, result, scope);
+    }
     let (total, selected) = match section {
         Section::Callers => {
             let mut rows: Vec<_> = result.callers.iter().collect();
