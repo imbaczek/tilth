@@ -359,7 +359,7 @@ fn find_callers_treesitter_batch(
             }
 
             // Some patterns match more than a call (see `callee_filter`).
-            if callee_filter.is_some_and(|keep| !keep(&cap.node)) {
+            if callee_filter.is_some_and(|keep| !keep(&cap.node, content_bytes)) {
                 continue;
             }
 
@@ -500,6 +500,250 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(callers, ["comment_caller", "docstring_caller"]);
+    }
+
+    /// A name is spelled the way its language spells it: with a non-ASCII
+    /// letter, a `$`, a shell function's `-`, or Ruby's and Elixir's
+    /// trailing `?` and `!`. The bloom pre-filter once read only ASCII
+    /// letters, digits and `_`, so it never held such a name and every file
+    /// was skipped before it was parsed (#375).
+    #[test]
+    fn call_sites_of_names_beyond_ascii_letters_digits_and_underscore_are_found() {
+        let ruby = "class Order\n  def persist!\n    self.ok?\n  end\n\n  \
+                    def ok?\n    self.count!=0\n  end\nend\n\norder.persist!\n";
+        let elixir = "defmodule Shop do\n  def show(id) do\n    Repo.get!(id)\n    \
+                      valid?(id)\n  end\nend\n";
+        for (file, source, target, want) in [
+            ("order.rb", ruby, "persist!", &[(11, "<top-level>")][..]),
+            ("order.rb", ruby, "ok?", &[(3, "Order.persist!")]),
+            ("order.rb", ruby, "count", &[(7, "Order.ok?")]),
+            ("shop.ex", elixir, "get!", &[(3, "Shop.show")]),
+            ("shop.ex", elixir, "valid?", &[(4, "Shop.show")]),
+            (
+                "uni.py",
+                "def größe():\n    return 1\n\ndef main():\n    return größe()\n",
+                "größe",
+                &[(5, "main")],
+            ),
+            (
+                "uni.rs",
+                "fn größe() -> u32 { 1 }\nfn main() { größe(); }\n",
+                "größe",
+                &[(2, "main")],
+            ),
+            (
+                "http.js",
+                "function $http() {}\nfunction main() { return $http(); }\n",
+                "$http",
+                &[(2, "main")],
+            ),
+            (
+                "http.ts",
+                "function $http(): void {}\nfunction main() { $http(); }\n",
+                "$http",
+                &[(2, "main")],
+            ),
+            (
+                "A.scala",
+                "object A {\n  def run$(): Int = 1\n  def main(): Int = run$()\n}\n",
+                "run$",
+                &[(3, "A.main")],
+            ),
+            (
+                "A.java",
+                "class A {\n  void run$() {}\n  void main() { run$(); }\n}\n",
+                "run$",
+                &[(3, "A.main")],
+            ),
+            (
+                "run.sh",
+                "my-helper() {\n  echo hi\n}\nmain() {\n  my-helper\n}\n",
+                "my-helper",
+                &[(5, "main")],
+            ),
+        ] {
+            assert_eq!(
+                caller_labels(file, source, target),
+                labels(want),
+                "{file}: {target}"
+            );
+        }
+    }
+
+    /// A string may hold code: a JavaScript template's `${…}`, Ruby's
+    /// `#{…}`, a Python f-string's `{…}`, a shell's `$(…)`. The bloom
+    /// pre-filter once skipped such a string whole, so a file whose only
+    /// mention of a name was a call in one was skipped before it was parsed
+    /// (#398).
+    #[test]
+    fn a_call_inside_an_interpolated_string_is_a_call_site() {
+        for (file, source, target, want) in [
+            (
+                "b.js",
+                "function main(x) {\n  return `n=${fmtx(x)}`;\n}\n",
+                "fmtx",
+                &[(2, "main")][..],
+            ),
+            (
+                "b.ts",
+                "function main(x: number) {\n  return `a ${`b`} ${ {k: 1}.k } ${fmtx(x)}`;\n}\n",
+                "fmtx",
+                &[(2, "main")],
+            ),
+            (
+                "b.tsx",
+                "function Main(x: number) {\n  return <p>{`n=${fmtx(x)}`}</p>;\n}\n",
+                "fmtx",
+                &[(2, "Main")],
+            ),
+            (
+                "b.rb",
+                "def main(x)\n  \"n=#{fmtx(x)}\"\nend\n",
+                "fmtx",
+                &[(2, "main")],
+            ),
+            (
+                "b.ex",
+                "defmodule B do\n  def main(x) do\n    \"n=#{fmtx(x)}\"\n  end\nend\n",
+                "fmtx",
+                &[(3, "B.main")],
+            ),
+            (
+                "B.kt",
+                "fun main(x: Int): String {\n    return \"n=${fmtx(x)}\"\n}\n",
+                "fmtx",
+                &[(2, "main")],
+            ),
+            (
+                "B.scala",
+                "object B {\n  def main(x: Int): String = s\"n=${fmtx(x)}\"\n}\n",
+                "fmtx",
+                &[(2, "B.main")],
+            ),
+            (
+                "b.swift",
+                "func main(x: Int) -> String {\n    return \"n=\\(fmtx(x))\"\n}\n",
+                "fmtx",
+                &[(2, "main")],
+            ),
+            (
+                "b.py",
+                "def main(x):\n    return f\"n={fmtx(x)}\"\n",
+                "fmtx",
+                &[(2, "main")],
+            ),
+            (
+                "B.cs",
+                "static class B {\n    static string Main(int x) { return $\"n={Fmtx(x)}\"; }\n}\n",
+                "Fmtx",
+                &[(2, "B.Main")],
+            ),
+            (
+                "b.sh",
+                "main() {\n  echo \"n=$(fmtx 1)\"\n}\n",
+                "fmtx",
+                &[(2, "main")],
+            ),
+            (
+                "b.sh",
+                "main() {\n  n=`fmtx 1`\n}\n",
+                "fmtx",
+                &[(2, "main")],
+            ),
+            (
+                "b.php",
+                "<?php\nfunction main($a) {\n  return \"n={$a->fmtx(1)}\";\n}\n",
+                "fmtx",
+                &[(3, "main")],
+            ),
+        ] {
+            assert_eq!(
+                caller_labels(file, source, target),
+                labels(want),
+                "{file}: {source:?}"
+            );
+        }
+    }
+
+    /// Ruby calls a method without parentheses: `subtotal + tax`,
+    /// `compute_tax subtotal`. The grammar reads such a call as a bare
+    /// `identifier`, the same node as a local variable, so only Ruby's own
+    /// rule tells them apart: a name is a local after something in its scope
+    /// binds it (an assignment, a parameter, a pattern), and a method call
+    /// everywhere else (#376).
+    #[test]
+    fn ruby_calls_without_parentheses_are_call_sites() {
+        let ruby = "class Order\n  def subtotal\n    10\n  end\n\n  \
+                    def total\n    subtotal + tax\n  end\n\n  \
+                    def tax\n    compute_tax subtotal\n  end\n\n  \
+                    def compute_tax(subtotal)\n    subtotal * 0.2\n  end\n\n  \
+                    def late\n    subtotal\n    subtotal = 1\n    subtotal\n  end\n\n  \
+                    def each_tax(lines)\n    lines.map { |subtotal| subtotal }\n    \
+                    lines.each { tax }\n  end\n\n  \
+                    def matched(order)\n    case order\n    in {subtotal:} then subtotal\n    \
+                    end\n  end\nend\n";
+        for (target, want) in [
+            (
+                "subtotal",
+                &[(7, "Order.total"), (11, "Order.tax"), (19, "Order.late")][..],
+            ),
+            ("tax", &[(7, "Order.total"), (26, "Order.each_tax")]),
+            ("compute_tax", &[(11, "Order.tax")]),
+        ] {
+            assert_eq!(
+                caller_labels("order.rb", ruby, target),
+                labels(want),
+                "{target}"
+            );
+        }
+    }
+
+    /// Every Elixir definition is a `call` node, and so is the head it opens
+    /// with: `def build(attrs)` holds a `build(attrs)` call. A head is where
+    /// a function is defined, not where it is called, so only the calls in
+    /// bodies, pipes, guards and default arguments are its call sites (#377).
+    #[test]
+    fn an_elixir_definition_head_is_not_a_call_site() {
+        let elixir = "defmodule M do\n\
+                      \x20 def run(x) do\n\
+                      \x20   x |> pub() |> priv()\n\
+                      \x20   mac(x)\n\
+                      \x20   macp(x)\n\
+                      \x20   guard_p(x) && guardp_p(x)\n\
+                      \x20   del(x)\n\
+                      \x20   fetch!(x)\n\
+                      \x20 end\n\
+                      \x20 def pub(x \\\\ default()), do: x\n\
+                      \x20 defp priv(x) when is_map(x), do: x\n\
+                      \x20 defp priv(x), do: priv(Map.new(x))\n\
+                      \x20 defmacro mac(x), do: x\n\
+                      \x20 defmacrop macp(x) do\n\
+                      \x20   x\n\
+                      \x20 end\n\
+                      \x20 defguard guard_p(x) when is_integer(x)\n\
+                      \x20 defguardp guardp_p(x) when guard_p(x) and x > 0\n\
+                      \x20 defdelegate del(x), to: Other\n\
+                      \x20 def fetch!(id), do: id\n\
+                      end\n";
+        for (target, want) in [
+            ("pub", &[(3, "M.run")][..]),
+            ("priv", &[(3, "M.run"), (12, "M.priv")]),
+            ("mac", &[(4, "M.run")]),
+            ("macp", &[(5, "M.run")]),
+            ("guard_p", &[(6, "M.run"), (18, "M.guardp_p")]),
+            ("guardp_p", &[(6, "M.run")]),
+            ("del", &[(7, "M.run")]),
+            ("fetch!", &[(8, "M.run")]),
+            ("default", &[(10, "M.pub")]),
+            ("is_map", &[(11, "M.priv")]),
+            ("is_integer", &[(17, "M.guard_p")]),
+        ] {
+            assert_eq!(
+                caller_labels("m.ex", elixir, target),
+                labels(want),
+                "{target}"
+            );
+        }
     }
 
     /// Each `(line, label)` of the call sites of `target` in `file`.

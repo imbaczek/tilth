@@ -1,10 +1,14 @@
 use serde_json::Value;
+use tilth_core::shown;
 
 use crate::diff::DiffSource;
 
 use super::anchor_path;
 
-pub(in crate::mcp) fn tool_diff(args: &Value) -> Result<String, String> {
+pub(in crate::mcp) fn tool_diff(
+    args: &Value,
+    server_root: Option<&std::path::Path>,
+) -> Result<String, String> {
     let page = crate::listing::Page::optional(args)?;
     let source = args.get("source").and_then(|v| v.as_str());
     let scope = args.get("scope").and_then(|v| v.as_str());
@@ -30,14 +34,14 @@ pub(in crate::mcp) fn tool_diff(args: &Value) -> Result<String, String> {
             return Err(format!(
                 "relative root \"{}\" cannot anchor the diff: set \"root\" to an absolute \
                  checkout directory (the server cannot see your shell's cwd).",
-                r.display()
+                shown::path(r)
             ));
         }
         if !r.is_dir() {
             return Err(format!(
                 "root \"{}\" is not a valid directory. Set \"root\" to an absolute checkout \
                  directory.",
-                r.display()
+                shown::path(r)
             ));
         }
     }
@@ -53,9 +57,10 @@ pub(in crate::mcp) fn tool_diff(args: &Value) -> Result<String, String> {
         }
         _ => {}
     }
+    let base = super::require_root(root.or(server_root))?;
     crate::diff::diff_paginated(
         &diff_source,
-        root,
+        Some(base),
         scope,
         search,
         blast,
@@ -68,6 +73,10 @@ pub(in crate::mcp) fn tool_diff(args: &Value) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    fn tool_diff(args: &Value) -> Result<String, String> {
+        super::tool_diff(args, crate::config::launch_dir().ok().as_deref())
+    }
+
     use super::*;
     use std::path::Path;
 
@@ -185,13 +194,16 @@ mod tests {
         // Fail closed: running git inside a nonexistent root would surface as
         // a cryptic spawn error (or fall back to the wrong checkout). Refuse
         // up front with the one-step recovery instead.
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("zzz");
+        let missing = missing.to_str().unwrap();
         let args = serde_json::json!({
             "source": "uncommitted",
-            "root": "/nonexistent/checkout/zzz",
+            "root": missing,
         });
         let err = tool_diff(&args).unwrap_err();
         assert!(
-            err.contains("/nonexistent/checkout/zzz") && err.contains("not a valid directory"),
+            err.contains(missing) && err.contains("not a valid directory"),
             "refusal must name the bad root: {err}"
         );
     }

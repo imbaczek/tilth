@@ -31,7 +31,7 @@ pub(crate) fn suggestion_suffix(scope: &Path) -> String {
             " — did you mean {label}: {}",
             hints
                 .iter()
-                .map(|p| format!("\"{}\"", p.display()))
+                .map(|p| format!("\"{}\"", tilth_core::shown::path(&p)))
                 .collect::<Vec<_>>()
                 .join(", ")
         )

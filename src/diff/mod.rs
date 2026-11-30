@@ -11,6 +11,7 @@ use rayon::prelude::*;
 
 use tilth_core::error::TilthError;
 use tilth_core::search::walk::{Walk, WalkConfig};
+use tilth_core::shown;
 use tilth_core::source::OpenFile;
 use tilth_core::types::OutlineKind;
 
@@ -428,7 +429,11 @@ fn run_git_diff_query(
     let git = git.args(extra);
     let literal_paths: Vec<_> = paths
         .iter()
-        .map(|path| PathBuf::from(format!(":(literal){}", path.display())))
+        .map(|path| {
+            let mut literal = std::ffi::OsString::from(":(literal)");
+            literal.push(path.as_os_str());
+            PathBuf::from(literal)
+        })
         .collect();
     let git = literal_paths.iter().fold(git, |git, path| git.path(path));
     git.run().map_err(|e| e.to_string())
@@ -590,7 +595,7 @@ fn diff_inner(
         if files.is_empty() && has_text {
             return Err(format!(
                 "{} names no file: a unified diff has a `--- ` and a `+++ ` line before each file's hunks",
-                path.display()
+                shown::path(path)
             ));
         }
     }
@@ -854,7 +859,7 @@ impl ScopeSpec {
             many => {
                 let names: Vec<String> = many
                     .iter()
-                    .map(|(_, _, o)| o.path.display().to_string())
+                    .map(|(_, _, o)| shown::path(&o.path).to_string())
                     .collect();
                 return Err(format!(
                     "'{}' matches {} changed files: {}. Give the path from the repository root.",
@@ -1003,8 +1008,8 @@ fn source_label(source: &DiffSource) -> String {
         DiffSource::GitUncommitted => "uncommitted".to_string(),
         DiffSource::GitStaged => "staged".to_string(),
         DiffSource::GitRef(r) => r.clone(),
-        DiffSource::Files(a, b) => format!("{} vs {}", a.display(), b.display()),
-        DiffSource::Patch(p) => format!("patch: {}", p.display()),
+        DiffSource::Files(a, b) => format!("{} vs {}", shown::path(a), shown::path(b)),
+        DiffSource::Patch(p) => format!("patch: {}", shown::path(p)),
         DiffSource::Log(r) => format!("log: {r}"),
     }
 }
@@ -2010,6 +2015,31 @@ diff --git a/src/main.rs b/src/main.rs
         );
     }
 
+    #[test]
+    #[cfg_attr(windows, ignore = "git quotes a Windows path in the diff header, #414")]
+    fn an_absolute_file_pair_keeps_the_new_path_absolute_in_the_heading() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.rs");
+        let dst = dir.path().join("dst.rs");
+        fs::write(&src, "fn f() -> u32 { 1 }\n").unwrap();
+        fs::write(&dst, "fn f() -> u32 { 2 }\n").unwrap();
+        let out = diff_configured(
+            &DiffSource::Files(src, dst.clone()),
+            dir.path(),
+            None,
+            None,
+            None,
+            0,
+            None,
+        )
+        .unwrap();
+        assert!(
+            out.contains(&format!("\n## {} (1 symbol)\n", dst.display())),
+            "{out}"
+        );
+        assert!(out.contains("[~]      f"), "{out}");
+    }
+
     /// `git diff --no-index` exits 1 for a file it cannot access, as it does
     /// for files that differ, so a missing side read as "No changes." (#358).
     /// It fails the way a read of it fails, resolved against the checkout.
@@ -2069,6 +2099,7 @@ diff --git a/src/main.rs b/src/main.rs
     /// file of the same name in it. Git prints relative and absolute roots
     /// differently, and both are read.
     #[test]
+    #[cfg_attr(windows, ignore = "git quotes a Windows path in the diff header, #414")]
     fn a_pair_of_directories_reads_each_file_from_its_side() {
         let dir = tempfile::tempdir().unwrap();
         for (path, content) in [
@@ -2099,6 +2130,12 @@ diff --git a/src/main.rs b/src/main.rs
         for root in [Path::new(""), dir.path()] {
             let out = pair(root.join("d1"), root.join("d2"));
             assert!(out.contains("4 files, 2 modified, 1 added"), "{out}");
+            if root.is_absolute() {
+                for file in ["d1/gone.rs", "d2/fresh.rs", "d2/x.rs", "d2/sub/s.rs"] {
+                    let heading = format!("## {} (1 symbol)", root.join(file).display());
+                    assert!(out.contains(&heading), "{heading:?}: {out}");
+                }
+            }
             for line in [
                 "x.rs (1 symbol)\n  [~]      a ",
                 "s.rs (1 symbol)\n  [~]      s ",
@@ -2145,6 +2182,7 @@ diff --git a/src/main.rs b/src/main.rs
 
     /// A count of one takes the singular noun in the overview (#294).
     #[test]
+    #[cfg_attr(windows, ignore = "git quotes a Windows path in the diff header, #414")]
     fn overview_counts_of_one_are_singular() {
         let dir = tempfile::tempdir().unwrap();
         let pair = |a: &str, b: &str| {
@@ -3057,6 +3095,10 @@ diff --git a/src/main.rs b/src/main.rs
     /// A file over the size cap is not searched for callers; when it names
     /// a changed symbol, the blast says so.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Windows prints relative paths with backslashes, #426"
+    )]
     fn diff_blast_names_a_big_file_it_did_not_search() {
         let limit = usize::try_from(tilth_core::source::MAX_FILE_SIZE).unwrap();
         let pad = "// padding line to push the file over the size limit\n".repeat(limit / 50 + 1);

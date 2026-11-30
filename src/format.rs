@@ -2,6 +2,7 @@ use std::fmt::{Display, Write};
 use std::path::Path;
 
 use crate::types::{estimate_tokens, ViewMode};
+use tilth_core::shown;
 
 /// The noun that follows a count of `n`: `one` when `n` is exactly 1 and
 /// `many` otherwise, as in "0 lines", "1 line", "2 lines". In "3 of 5 lines"
@@ -48,7 +49,7 @@ pub fn file_header(path: &Path, byte_len: u64, line_count: u32, mode: ViewMode) 
     };
     format!(
         "# {} ({line_count} {}, {token_str}) [{mode}]",
-        path.display(),
+        shown::path(path),
         noun(line_count, "line", "lines")
     )
 }
@@ -56,7 +57,7 @@ pub fn file_header(path: &Path, byte_len: u64, line_count: u32, mode: ViewMode) 
 /// Build header for binary files: `# path (binary, size, mime) [skipped]`
 pub fn binary_header(path: &Path, byte_len: u64, mime: &str) -> String {
     let summary = binary_summary(byte_len, mime);
-    format!("# {} ({summary}) [skipped]", path.display())
+    format!("# {} ({summary}) [skipped]", shown::path(path))
 }
 
 /// The `binary, <size>, <mime>` fragment shared by read headers and glob previews.
@@ -65,7 +66,10 @@ pub(crate) fn binary_summary(byte_len: u64, mime: &str) -> String {
     format!("binary, {size_str}, {mime}")
 }
 
-/// Build header for search results.
+/// Build header for search results. `by_qualified_text` says the usages are
+/// the lines that spell a qualified query (`Engine::run`); the line under the
+/// usage count then says that calls through a receiver are not among them,
+/// and that callers, which matches them by the bare name, finds them.
 pub fn search_header(
     query: &str,
     scope: &Path,
@@ -73,6 +77,7 @@ pub fn search_header(
     total: usize,
     defs: usize,
     usages: usize,
+    by_qualified_text: bool,
 ) -> String {
     // When the display cap bit, say so — a bare capped count reads as a
     // complete result and silently under-reports (the #51 bug).
@@ -90,7 +95,16 @@ pub fn search_header(
             noun(u, "usage", "usages")
         ),
     };
-    format!("# Search: \"{query}\" in {} — {parts}", scope.display())
+    let header = format!("# Search: \"{query}\" in {} — {parts}", shown::path(scope));
+    // Only a header with a definition states a usage count.
+    if !by_qualified_text || defs == 0 {
+        return header;
+    }
+    let name = tilth_core::search::scope::split_qualified(query).1;
+    format!(
+        "{header}\n> Usages match the text `{query}`, not calls through a receiver; \
+         callers finds those by the name `{name}`."
+    )
 }
 
 /// Human-readable file size. Integer math only — no floats.
@@ -179,17 +193,16 @@ pub(crate) fn parse_anchor(s: &str) -> Option<(usize, u16)> {
     Some((line, hash))
 }
 
-/// Path relative to scope for cleaner output. Falls back to full path.
+/// Path relative to scope for cleaner output, as [`shown::path`] prints it.
+/// Falls back to full path.
 pub(crate) fn rel(path: &Path, scope: &Path) -> String {
     let relative = path.strip_prefix(scope).unwrap_or(path);
-    if relative.as_os_str().is_empty() {
-        path.file_name().map_or_else(
-            || path.display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        )
+    let shown_path = if relative.as_os_str().is_empty() {
+        path.file_name().map_or(path, Path::new)
     } else {
-        relative.display().to_string()
-    }
+        relative
+    };
+    shown::path(shown_path).to_string()
 }
 
 #[cfg(test)]
@@ -211,7 +224,7 @@ mod tests {
         let header = file_header(Path::new("a.rs"), 0, 0, ViewMode::Full);
         assert_eq!(header, "# a.rs (0 lines, ~0 tokens) [full]");
 
-        let search = search_header("q", Path::new("src"), 1, 1, 1, 0);
+        let search = search_header("q", Path::new("src"), 1, 1, 1, 0, false);
         assert_eq!(
             search,
             "# Search: \"q\" in src — 1 match (1 definition, 0 usages)"
@@ -259,18 +272,18 @@ mod tests {
         let scope = Path::new("src");
         // Nothing hidden — the bare total, exactly as before.
         assert_eq!(
-            search_header("handleAuth", scope, 6, 6, 2, 4),
+            search_header("handleAuth", scope, 6, 6, 2, 4, false),
             "# Search: \"handleAuth\" in src — 6 matches (2 definitions, 4 usages)"
         );
         // Capped — the shown count is qualified by the real total, and the
         // definition/usage breakdown still describes the whole result set.
         assert_eq!(
-            search_header("handleAuth", scope, 10, 42, 2, 40),
+            search_header("handleAuth", scope, 10, 42, 2, 40, false),
             "# Search: \"handleAuth\" in src — 10 of 42 matches (2 definitions, 40 usages)"
         );
         // Content/regex results report no definitions — count only.
         assert_eq!(
-            search_header("needle", scope, 10, 15, 0, 15),
+            search_header("needle", scope, 10, 15, 0, 15, false),
             "# Search: \"needle\" in src — 10 of 15 matches"
         );
     }

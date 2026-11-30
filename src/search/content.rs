@@ -321,6 +321,7 @@ fn search_capped_with_visited(
         total_found: total,
         definitions: 0,
         usages: total,
+        usages_by_qualified_text: false,
         facet_totals,
         scope_counts: Vec::new(),
         count_estimate: CountEstimate::Exact(total),

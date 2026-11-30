@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::format::rel;
 use streaming_iterator::StreamingIterator;
+use tilth_core::shown;
 
 use crate::error::TilthError;
 use crate::lang::detect_file_type;
@@ -296,7 +298,7 @@ pub(crate) fn find_callers_treesitter_batch(
                 }
 
                 // Some patterns match more than a call (see `callee_filter`).
-                if callee_filter.is_some_and(|keep| !keep(&cap.node)) {
+                if callee_filter.is_some_and(|keep| !keep(&cap.node, content_bytes)) {
                     continue;
                 }
 
@@ -762,7 +764,7 @@ fn write_caller_bucket(
         output,
         "# Callers of \"{}\" in {} — {} call site{}",
         target,
-        scope.display(),
+        shown::path(scope),
         total,
         if total == 1 { "" } else { "s" }
     );
@@ -795,7 +797,7 @@ fn write_caller_bucket(
         let _ = write!(
             output,
             "\n## {}:{} [caller: {}]\n",
-            crate::format::rel(&caller.path, scope),
+            rel(&caller.path, scope),
             caller.line,
             caller.calling_function
         );
@@ -969,11 +971,7 @@ fn write_second_hop_impact(
     output.push_str("\n-- impact (2nd hop) --\n");
 
     for site in &listed {
-        let rel_path = site
-            .path
-            .strip_prefix(walk.scope)
-            .unwrap_or(&site.path)
-            .display();
+        let rel_path = rel(&site.path, walk.scope);
         let _ = writeln!(
             output,
             "  {:<20} {}:{}  -> {}",
@@ -1160,8 +1158,8 @@ fn no_callers_message(target: &str, scope: &Path, target_seen: bool, glob: Optio
         return format!(
             "# Callers of \"{target}\" in {scope_disp} — no call sites found\n\n\
              The name \"{target}\" does not appear anywhere in scope. \
-             Check the spelling, or widen scope if you expected hits outside this scope.",
-            scope_disp = scope.display()
+             Check the spelling, or widen scope if you expected hits outside this directory.",
+            scope_disp = shown::path(scope)
         );
     }
     // Only mention glob-driven test exclusion when a glob was actually used.
@@ -1181,7 +1179,7 @@ fn no_callers_message(target: &str, scope: &Path, target_seen: bool, glob: Optio
          \n  • framework registration (HTTP routes, JSON-RPC, plugin systems, decorators)\
          \n  • function values stored in maps, structs, or passed as callbacks{glob_hint}\n\
          \nVerify with `tilth_search \"{target}\"` to see how it's referenced before assuming dead code.",
-        scope_disp = scope.display()
+        scope_disp = shown::path(scope)
     )
 }
 

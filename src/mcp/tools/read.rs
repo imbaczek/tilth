@@ -160,6 +160,7 @@ fn render_read(
         return super::read_symbols::read(args, cache, session, edit_mode);
     }
     let budget = args.get("budget").and_then(serde_json::Value::as_u64);
+    let read_budget = budget.or_else(|| mcp_navigation.then_some(crate::budget::DEFAULT_BUDGET));
     // Extract optional root for anchoring relative paths. A relative path
     // without an absolute `root` is unresolvable (the server cannot see the
     // caller's shell cwd) — propagate that refusal at each path-resolution site.
@@ -217,6 +218,7 @@ fn render_read(
         let deadline = std::time::Instant::now() + crate::config::Config::current().batch_timeout;
 
         let mut results = Vec::with_capacity(paths_arr.len());
+        let mut fitted = Vec::new();
         for (i, p) in paths_arr.iter().enumerate() {
             // Check deadline before each file
             if std::time::Instant::now() > deadline {
@@ -239,7 +241,7 @@ fn render_read(
                 crate::read::source::mark_incomplete();
                 if force_signature || force_stripped {
                     Err(TilthError::InvalidQuery {
-                        query: path.display().to_string(),
+                        query: tilth_core::shown::path(&path).to_string(),
                         reason: "directory listings do not support signature/stripped modes".into(),
                     })
                 } else {
@@ -252,15 +254,43 @@ fn render_read(
             } else if force_stripped {
                 read_stripped_file(&path, cache).map(|(body, _, _)| body)
             } else {
-                crate::read::read_file_with_budget(
+                let read = crate::read::read_file_with_budget(
                     &path, None, force_full, cache, edit_mode, budget,
-                )
+                );
+                if read.is_ok() {
+                    fitted.push((results.len(), path.clone()));
+                }
+                read
             };
             match read {
                 Ok(output) => results.push(output),
                 Err(e) => {
                     crate::read::source::mark_incomplete();
-                    results.push(format!("# {} — error: {}", path.display(), e));
+                    results.push(format!(
+                        "# {} — error: {}",
+                        tilth_core::shown::path(&path),
+                        e
+                    ));
+                }
+            }
+        }
+        let sizes: Vec<u64> = results
+            .iter()
+            .map(|view| crate::types::estimate_tokens(view.len() as u64 + 2))
+            .collect();
+        if let Some(share) = read_budget.and_then(|budget| fair_share(&sizes, budget)) {
+            for (index, path) in fitted {
+                if sizes[index] > share && std::time::Instant::now() < deadline {
+                    if let Ok(view) = crate::read::read_file_with_budget(
+                        &path,
+                        None,
+                        force_full,
+                        cache,
+                        edit_mode,
+                        Some(share.saturating_sub(1)),
+                    ) {
+                        results[index] = view;
+                    }
                 }
             }
         }
@@ -335,7 +365,7 @@ fn render_read(
             crate::read::read_ranges_page(&path, &ranges, edit_mode, page, mcp_navigation)
                 .map_err(|e| e.to_string())?
         } else {
-            match budget {
+            match read_budget {
                 Some(b) => crate::read::read_ranges_with_budget(&path, &ranges, edit_mode, b)
                     .map_err(|e| e.to_string())?,
                 None => crate::read::read_ranges(&path, &ranges, edit_mode)
@@ -357,6 +387,15 @@ fn render_read(
                 .map_err(|e| e.to_string())?;
         return Ok(crate::listing::finish(&output, budget));
     }
+    let related_hint = if section.is_none() && crate::read::would_outline(&path) {
+        let related = crate::read::imports::resolve_related_files(&path);
+        crate::read::related_hint(related.iter().map(PathBuf::as_path))
+    } else {
+        String::new()
+    };
+    let file_budget = budget.map(|budget| {
+        budget.saturating_sub(crate::types::estimate_tokens(related_hint.len() as u64))
+    });
     let mut output = if section.is_none() && force_signature {
         read_signature_file(&path, cache)
             .map(|(body, _)| body)
@@ -366,21 +405,52 @@ fn render_read(
             .map(|(body, _, _)| body)
             .map_err(|e| e.to_string())?
     } else {
-        crate::read::read_file_with_budget(&path, section, force_full, cache, edit_mode, budget)
-            .map_err(|e| e.to_string())?
+        crate::read::read_file_with_budget(
+            &path,
+            section,
+            force_full,
+            cache,
+            edit_mode,
+            file_budget,
+        )
+        .map_err(|e| e.to_string())?
     };
 
-    // Append related-file hint for outlined code files (not section reads, not batch).
-    if section.is_none() && crate::read::would_outline(&path) {
-        let related = crate::read::imports::resolve_related_files(&path);
-        if !related.is_empty() {
-            output.push_str(&crate::read::related_hint(
-                related.iter().map(std::path::PathBuf::as_path),
-            ));
+    if section.is_none() && !force_signature && !force_stripped && budget.is_none() {
+        let cost = crate::types::estimate_tokens((output.len() + related_hint.len()) as u64);
+        if let Some(cap) = read_budget.filter(|cap| cost > *cap) {
+            let hint_cost = crate::types::estimate_tokens(related_hint.len() as u64);
+            output = crate::read::read_file_with_budget(
+                &path,
+                None,
+                force_full,
+                cache,
+                edit_mode,
+                Some(cap.saturating_sub(hint_cost)),
+            )
+            .map_err(|error| error.to_string())?;
         }
     }
+    output.push_str(&related_hint);
 
     Ok(apply_budget(&output, budget))
+}
+
+fn fair_share(sizes: &[u64], budget: u64) -> Option<u64> {
+    if sizes.iter().sum::<u64>() <= budget {
+        return None;
+    }
+    let mut sorted = sizes.to_vec();
+    sorted.sort_unstable();
+    let mut left = budget;
+    for (k, &size) in sorted.iter().enumerate() {
+        let share = left / (sorted.len() - k) as u64;
+        if size > share {
+            return Some(share);
+        }
+        left -= size;
+    }
+    None
 }
 
 // `cache` is intentionally unwired on the tree-sitter path: OutlineCache stores

@@ -36,6 +36,8 @@ pub const SPEC: LangSpec = LangSpec {
     has_lifetimes: false,
     triple_quoted_strings: false,
     hash_comments: false,
+    names: crate::lang::spec::NameRule::PLAIN,
+    interpolation: None,
     strip_family: None,
     extract_receiver: None,
     callee_filter: None,

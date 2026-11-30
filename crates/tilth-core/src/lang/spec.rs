@@ -20,6 +20,10 @@ use crate::types::Lang;
 /// the file's path, and the search scope that path is judged relative to.
 pub type TestSiteFn = fn(&tree_sitter::Node, &[u8], &Path, &Path) -> bool;
 
+/// Signature of [`LangSpec::callee_filter`]: the captured node and the file's
+/// bytes.
+pub type CalleeFilterFn = fn(&tree_sitter::Node, &[u8]) -> bool;
+
 /// All per-language data and behavior in one record. Read via `spec(lang)`.
 pub struct LangSpec {
     /// Human-readable language name (`lang_display_name`).
@@ -50,13 +54,20 @@ pub struct LangSpec {
     /// Whether a `#` that starts a word opens a line comment
     /// (`Lang::has_hash_comments`).
     pub hash_comments: bool,
+    /// What a name is made of (`Lang::names`).
+    pub names: NameRule,
+    /// How a string holds code, or `None` when no string does
+    /// (`Lang::interpolation`).
+    pub interpolation: Option<Interpolation>,
     /// Coarse comment-syntax family for cognitive-load stripping (`StripLang`).
     pub strip_family: Option<StripFamily>,
     /// Go-only: extract the method receiver name from file content.
     pub extract_receiver: Option<fn(&str, &tree_sitter::Language) -> Option<String>>,
-    /// Rust-only: reject a `@callee` capture that `callee_query` matched too
-    /// loosely. Consumers of the capture apply it when present.
-    pub callee_filter: Option<fn(&tree_sitter::Node) -> bool>,
+    /// Rust, Ruby and Elixir: reject a `@callee` capture that `callee_query`
+    /// matched too loosely, given the captured node and the file's bytes:
+    /// Rust's raw macro tokens, Ruby's local variables, Elixir's function
+    /// heads. Consumers of the capture apply it when present.
+    pub callee_filter: Option<CalleeFilterFn>,
     /// Rust-only: whether a call site is test code by a signal only the source
     /// carries — a `#[test]` function, a `#[cfg(test)]` module, or a file under
     /// a `tests` directory. Languages whose tests `is_test_file` recognises
@@ -96,6 +107,80 @@ impl StdlibRule {
             Self::GoRoots(set) => set.contains(&source.split('/').next().unwrap_or(source)),
         }
     }
+}
+
+/// What a language's names are made of, as its grammar reads them: letters,
+/// digits and `_` in every language (letters and digits of any script), and
+/// not starting with a digit. A language may add characters that count as
+/// letters (JavaScript's `$`, a shell function's `-`) and marks a name may
+/// end with (Ruby's and Elixir's `valid?` and `save!`).
+#[derive(Debug, Clone, Copy)]
+pub struct NameRule {
+    /// Characters that count as letters, anywhere in a name.
+    pub letters: &'static [char],
+    /// Characters one of which may end a name.
+    pub marks: &'static [char],
+}
+
+impl NameRule {
+    /// Letters, digits and `_` alone: the rule of most languages, and of a
+    /// file in no known language.
+    pub const PLAIN: Self = Self {
+        letters: &[],
+        marks: &[],
+    };
+
+    /// Whether `c` can start a name.
+    #[must_use]
+    pub fn starts(self, c: char) -> bool {
+        c.is_alphabetic() || c == '_' || self.letters.contains(&c)
+    }
+
+    /// Whether `c` can follow the first character of a name.
+    #[must_use]
+    pub fn continues(self, c: char) -> bool {
+        c.is_alphanumeric() || c == '_' || self.letters.contains(&c)
+    }
+
+    /// Whether `c` can end a name after the characters [`Self::continues`]
+    /// accepts.
+    #[must_use]
+    pub fn ends(self, c: char) -> bool {
+        self.marks.contains(&c)
+    }
+
+    /// Whether `s` is one whole name.
+    #[must_use]
+    pub fn is_name(self, s: &str) -> bool {
+        let body = s.strip_suffix(|c| self.ends(c)).unwrap_or(s);
+        let mut chars = body.chars();
+        chars.next().is_some_and(|c| self.starts(c)) && chars.all(|c| self.continues(c))
+    }
+}
+
+/// How a language writes code inside a string: a JavaScript template's
+/// `${…}`, Ruby's `#{…}`, Swift's `\(…)`. Each such hole is code, read to
+/// the bracket that closes it; the rest of the string is text.
+#[derive(Debug, Clone, Copy)]
+pub struct Interpolation {
+    /// The quotes whose strings hold code.
+    pub quotes: &'static [u8],
+    /// Whether the source before such a quote marks its string as one that
+    /// holds code: `f"…"` in Python, `$"…"` in C#. `None` when every string
+    /// opened by one of `quotes` does.
+    pub marked: Option<fn(&[u8]) -> bool>,
+    /// The ways a hole opens.
+    pub holes: &'static [Hole],
+}
+
+/// One way a hole opens in a string, and the byte that closes it.
+#[derive(Debug, Clone, Copy)]
+pub struct Hole {
+    /// The text that opens the hole, ending in its opening bracket when it
+    /// has one: `${`, `\(`.
+    pub opens: &'static [u8],
+    /// The byte that closes the hole: `}`, `)`, or a shell's `` ` ``.
+    pub closes: u8,
 }
 
 /// Coarse 6-way grouping of comment / log syntax for `strip::strip_noise`.
@@ -312,6 +397,60 @@ mod tests {
     }
 
     #[test]
+    fn interpolation_languages() {
+        for &lang in mod_all_langs_for_test() {
+            assert_eq!(
+                spec(lang).interpolation.is_some(),
+                !matches!(
+                    lang,
+                    Lang::Rust
+                        | Lang::Go
+                        | Lang::Java
+                        | Lang::C
+                        | Lang::Cpp
+                        | Lang::Dockerfile
+                        | Lang::Make
+                        | Lang::CommonLisp
+                ),
+                "{lang:?} interpolation mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn name_rule_languages() {
+        for &lang in mod_all_langs_for_test() {
+            let names = spec(lang).names;
+            let letters: &[char] = match lang {
+                Lang::JavaScript | Lang::TypeScript | Lang::Tsx | Lang::Java | Lang::Scala => {
+                    &['$']
+                }
+                Lang::Bash => &['-'],
+                _ => &[],
+            };
+            let marks: &[char] = match lang {
+                Lang::Ruby | Lang::Elixir => &['?', '!'],
+                _ => &[],
+            };
+            assert_eq!(
+                (names.letters, names.marks),
+                (letters, marks),
+                "{lang:?} name rule mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_is_whole_by_its_rule() {
+        let ruby = spec(Lang::Ruby).names;
+        assert!(ruby.is_name("save!") && ruby.is_name("valid?") && ruby.is_name("größe"));
+        assert!(!ruby.is_name("!") && !ruby.is_name("a!b") && !ruby.is_name("1st"));
+        assert!(!NameRule::PLAIN.is_name("save!") && !NameRule::PLAIN.is_name("$ref"));
+        assert!(spec(Lang::JavaScript).names.is_name("$ref"));
+        assert!(!NameRule::PLAIN.is_name(""));
+    }
+
+    #[test]
     fn only_go_extracts_a_receiver() {
         for &lang in mod_all_langs_for_test() {
             assert_eq!(
@@ -323,13 +462,13 @@ mod tests {
     }
 
     #[test]
-    fn only_rust_filters_callee_captures() {
+    fn only_rust_ruby_and_elixir_filter_callee_captures() {
         for &lang in mod_all_langs_for_test() {
             assert_eq!(
                 spec(lang).callee_filter.is_some(),
-                matches!(lang, Lang::Rust),
-                "{lang:?} callee-filter presence mismatch — only Rust's callee \
-                 query has a pattern loose enough to need one"
+                matches!(lang, Lang::Rust | Lang::Ruby | Lang::Elixir),
+                "{lang:?} callee-filter presence mismatch — only Rust's, Ruby's \
+                 and Elixir's callee queries have a pattern loose enough to need one"
             );
         }
     }

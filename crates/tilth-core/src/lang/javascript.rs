@@ -1,6 +1,9 @@
 //! JavaScript language spec. Shares callee/sibling queries with TS/TSX.
 
-use crate::lang::spec::{LangSpec, StdlibRule, StripFamily, DEFAULT_DEFS, DEFAULT_DEF_KINDS};
+use crate::lang::spec::{
+    Hole, Interpolation, LangSpec, NameRule, StdlibRule, StripFamily, DEFAULT_DEFS,
+    DEFAULT_DEF_KINDS,
+};
 
 /// Callee query shared by JavaScript, TypeScript, and TSX.
 pub(crate) const CALLEE_QUERY: &str = concat!(
@@ -11,6 +14,23 @@ pub(crate) const CALLEE_QUERY: &str = concat!(
 /// Sibling (`this.x`) query shared by JavaScript, TypeScript, and TSX.
 pub(crate) const SIBLING_QUERY: &str =
     "(member_expression object: (this) property: [(property_identifier) (private_property_identifier)] @ref)\n";
+
+/// Name rule shared by JavaScript, TypeScript, and TSX: `$` is a letter.
+pub(crate) const NAMES: NameRule = NameRule {
+    letters: &['$'],
+    marks: &[],
+};
+
+/// Interpolation shared by JavaScript, TypeScript, and TSX: a template
+/// literal's `${…}`.
+pub(crate) const INTERPOLATION: Interpolation = Interpolation {
+    quotes: b"`",
+    marked: None,
+    holes: &[Hole {
+        opens: b"${",
+        closes: b'}',
+    }],
+};
 
 pub(crate) const SPEC: LangSpec = LangSpec {
     display: "JavaScript",
@@ -25,6 +45,8 @@ pub(crate) const SPEC: LangSpec = LangSpec {
     has_lifetimes: false,
     triple_quoted_strings: false,
     hash_comments: false,
+    names: NAMES,
+    interpolation: Some(INTERPOLATION),
     strip_family: Some(StripFamily::JsTs),
     extract_receiver: None,
     callee_filter: None,

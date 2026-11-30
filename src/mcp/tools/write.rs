@@ -18,8 +18,10 @@ use serde_json::Value;
 
 use crate::format::noun;
 use crate::session::Session;
+use crate::timeout::TimeLimit;
 use tilth_core::index::bloom::BloomFilterCache;
 use tilth_core::search::walk::WalkConfig;
+use tilth_core::shown;
 
 /// Parse one `files[]` entry into a hash-mode edit task. Parse errors are
 /// deferred onto the task so a malformed entry surfaces as a per-file failure
@@ -249,20 +251,17 @@ fn cross_worktree_warning(path: &Path, server_root: &Path) -> Option<String> {
         "\n⚠️  cross-worktree write: resolved path is {} (git root: {}), \
          server root's git root: {}. Pass `root` or use an absolute path to \
          make the target explicit.",
-        resolved.display(),
-        write_root.display(),
-        server_git_root.display(),
+        shown::path(&resolved),
+        shown::path(&write_root),
+        shown::path(&server_git_root),
     ))
 }
 
 /// Returns the resolved absolute path of `path` for success output, falling
-/// back to `path.display()` if canonicalize fails. Callers must only invoke
+/// back to `path` itself if canonicalize fails. Callers must only invoke
 /// this after a successful write so the file exists.
 fn resolved_display(path: &Path) -> String {
-    path.canonicalize()
-        .unwrap_or_else(|_| path.to_path_buf())
-        .display()
-        .to_string()
+    shown::path(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf())).to_string()
 }
 
 #[expect(clippy::too_many_lines, reason = "split by responsibility in #315")]
@@ -272,6 +271,7 @@ pub(in crate::mcp) fn tool_write(
     bloom: &Arc<BloomFilterCache>,
     walk: WalkConfig,
     server_root: Option<&Path>,
+    limit: &TimeLimit,
 ) -> Result<String, String> {
     let files_val = args
         .get("files")
@@ -406,8 +406,8 @@ pub(in crate::mcp) fn tool_write(
                 if !path_within_scope(&path, root) {
                     direct_results.push(format!(
                         "## {}\nerror: refusing write outside scope ({}); {widen_hint}",
-                        path.display(),
-                        root.display()
+                        shown::path(&path),
+                        shown::path(root)
                     ));
                     continue;
                 }
@@ -415,7 +415,7 @@ pub(in crate::mcp) fn tool_write(
             Err(e) => {
                 direct_results.push(format!(
                     "## {}\nerror: scope unresolvable ({e}); refusing write",
-                    path.display(),
+                    shown::path(&path),
                 ));
                 continue;
             }
@@ -430,14 +430,14 @@ pub(in crate::mcp) fn tool_write(
                 let Some(content) = f.get("content").and_then(|v| v.as_str()) else {
                     direct_results.push(format!(
                         "## {}\nerror: 'content' must be a string",
-                        path.display()
+                        shown::path(&path)
                     ));
                     continue;
                 };
                 let Some(overwrite) = parse_overwrite_flag(f) else {
                     direct_results.push(format!(
                         "## {}\nerror: 'overwrite' must be a boolean",
-                        path.display()
+                        shown::path(&path)
                     ));
                     continue;
                 };
@@ -472,18 +472,18 @@ pub(in crate::mcp) fn tool_write(
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                         direct_results.push(format!(
                             "## {}\nerror: {}",
-                            path.display(),
+                            shown::path(&path),
                             tilth_core::error::TilthError::AlreadyExists { path: path.clone() }
                         ));
                     }
-                    Err(e) => direct_results.push(format!("## {}\nerror: {e}", path.display())),
+                    Err(e) => direct_results.push(format!("## {}\nerror: {e}", shown::path(&path))),
                 }
             }
             "append" | "a" => {
                 let Some(content) = f.get("content").and_then(|v| v.as_str()) else {
                     direct_results.push(format!(
                         "## {}\nerror: 'content' must be a string",
-                        path.display()
+                        shown::path(&path)
                     ));
                     continue;
                 };
@@ -507,12 +507,12 @@ pub(in crate::mcp) fn tool_write(
                         direct_results.push(block);
                         direct_applied.push(path);
                     }
-                    Err(e) => direct_results.push(format!("## {}\nerror: {e}", path.display())),
+                    Err(e) => direct_results.push(format!("## {}\nerror: {e}", shown::path(&path))),
                 }
             }
             other => direct_results.push(format!(
                 "## {}\nerror: unknown mode '{other}' (use hash, overwrite, append)",
-                path.display()
+                shown::path(&path)
             )),
         }
     }
@@ -528,7 +528,7 @@ pub(in crate::mcp) fn tool_write(
                 session.record_read(path);
             }
         }
-        match crate::edit::apply_batch(hash_tasks, bloom, walk, show_diff, scope) {
+        match crate::edit::apply_batch(hash_tasks, bloom, walk, show_diff, scope, limit) {
             Ok(batch) => {
                 output.push_str(&batch.output);
                 // Cross-worktree warning for the hash-mode relative paths whose
@@ -570,6 +570,14 @@ pub(in crate::mcp) fn tool_write(
 )]
 mod tests {
     use super::*;
+
+    /// A time limit no blast walk in these tests comes near.
+    fn no_limit() -> TimeLimit {
+        TimeLimit::starting_now(
+            Arc::new(crate::timeout::ThreadTracker::new()),
+            std::time::Duration::from_secs(3600),
+        )
+    }
 
     fn fresh_bloom() -> Arc<BloomFilterCache> {
         Arc::new(BloomFilterCache::new())
@@ -617,6 +625,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             None,
+            &no_limit(),
         )
         .unwrap();
         assert!(out.contains("created"), "expected 'created' verb: {out}");
@@ -638,6 +647,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             None,
+            &no_limit(),
         )
         .unwrap();
         assert!(
@@ -666,6 +676,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             None,
+            &no_limit(),
         )
         .unwrap();
         assert!(
@@ -689,6 +700,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             None,
+            &no_limit(),
         )
         .unwrap();
         assert!(out.contains("append"), "expected 'append' summary: {out}");
@@ -713,6 +725,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             None,
+            &no_limit(),
         )
         .expect_err("duplicate paths must be rejected");
         assert!(err.contains("duplicate file path"), "unexpected err: {err}");
@@ -734,6 +747,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             None,
+            &no_limit(),
         )
         .unwrap();
         assert!(
@@ -763,6 +777,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             None,
+            &no_limit(),
         )
         .unwrap();
         assert!(
@@ -791,6 +806,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             None,
+            &no_limit(),
         )
         .unwrap();
         assert!(
@@ -820,6 +836,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             None,
+            &no_limit(),
         )
         .unwrap();
         assert!(
@@ -850,6 +867,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             Some(server_root.path()),
+            &no_limit(),
         )
         .unwrap();
         assert!(
@@ -870,6 +888,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             None,
+            &no_limit(),
         )
         .unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "probe\n");
@@ -892,6 +911,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             None,
+            &no_limit(),
         )
         .unwrap();
         assert!(
@@ -915,6 +935,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             None,
+            &no_limit(),
         )
         .unwrap();
         // 3 pre-existing lines → the appended line is numbered 4, and only it is
@@ -943,6 +964,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             None,
+            &no_limit(),
         )
         .unwrap()
     }
@@ -1058,6 +1080,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             None,
+            &no_limit(),
         )
         .expect("create succeeds");
         let expected = root_path.join("relative/file.txt");
@@ -1096,6 +1119,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             None,
+            &no_limit(),
         )
         .expect("create succeeds");
         assert!(
@@ -1136,6 +1160,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             None,
+            &no_limit(),
         )
         .expect("create succeeds");
         let abs_path = p.canonicalize().unwrap();
@@ -1162,6 +1187,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             None,
+            &no_limit(),
         )
         .expect_err("relative root must be rejected");
         assert!(
@@ -1199,6 +1225,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             Some(dir_a.path()),
+            &no_limit(),
         )
         .expect("root-only write (no scope) must succeed into root, not refuse");
         assert!(
@@ -1236,6 +1263,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             Some(server_root.path()),
+            &no_limit(),
         )
         .unwrap();
         assert!(out.contains("created"), "{out}");
@@ -1255,6 +1283,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             None,
+            &no_limit(),
         )
         .unwrap();
         assert!(
@@ -1370,6 +1399,7 @@ mod tests {
             &fresh_bloom(),
             WalkConfig::default(),
             None,
+            &no_limit(),
         )
         .expect("hash edit succeeds");
 

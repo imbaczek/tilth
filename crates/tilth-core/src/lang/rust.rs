@@ -3,7 +3,9 @@
 
 use std::path::Path;
 
-use crate::lang::spec::{LangSpec, StdlibRule, StripFamily, DEFAULT_DEFS, DEFAULT_DEF_KINDS};
+use crate::lang::spec::{
+    LangSpec, NameRule, StdlibRule, StripFamily, DEFAULT_DEFS, DEFAULT_DEF_KINDS,
+};
 
 const CALLEE_QUERY: &str = concat!(
     "(call_expression function: (identifier) @callee)\n",
@@ -32,7 +34,7 @@ const SIBLING_QUERY: &str = concat!(
 /// Raw tokens are all this can go on, so it neither over- nor under-matches
 /// perfectly: `matches!(x, Foo(_))` and `#[cfg(not(unix))]` still look like
 /// calls, and a turbofish (`m!(parse::<u32>(s))`) still looks like none.
-fn callee_is_call(node: &tree_sitter::Node) -> bool {
+fn callee_is_call(node: &tree_sitter::Node, _content: &[u8]) -> bool {
     if node.parent().is_some_and(|p| p.kind() == "token_tree") {
         node.next_sibling()
             .is_some_and(|n| n.kind() == "token_tree")
@@ -103,6 +105,8 @@ pub(crate) const SPEC: LangSpec = LangSpec {
     has_lifetimes: true,
     triple_quoted_strings: false,
     hash_comments: false,
+    names: NameRule::PLAIN,
+    interpolation: None,
     strip_family: Some(StripFamily::Rust),
     extract_receiver: None,
     callee_filter: Some(callee_is_call),

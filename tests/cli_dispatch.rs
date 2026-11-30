@@ -994,7 +994,11 @@ fn mcp_startup_rejects_invalid_explicit_scopes() {
             .arg(&scope)
             .output()
             .unwrap();
-        assert!(!output.status.success(), "accepted {}", scope.display());
+        assert!(
+            !output.status.success(),
+            "accepted {}",
+            tilth_core::shown::path(&scope)
+        );
         assert_eq!(output.stdout, [] as [u8; 0]);
         assert_ne!(output.stderr, [] as [u8; 0]);
     }

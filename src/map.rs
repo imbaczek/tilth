@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+use tilth_core::shown;
 
 use crate::cache::OutlineCache;
 use crate::lang::detect_file_type;
@@ -119,7 +120,11 @@ fn generate_inner(
         }
     }
 
-    let mut out = format!("# Map: {} (depth {})\n", scope.display(), depth);
+    let mut out = format!(
+        "# Map: {} (depth {})\n",
+        tilth_core::shown::path(&scope),
+        depth
+    );
     if let Some(page) = page {
         let _ = write!(
             out,
@@ -305,7 +310,12 @@ fn format_tree(
         for f in files {
             if let Some(ref symbols) = f.symbols {
                 if symbols.is_empty() {
-                    let _ = writeln!(out, "{prefix}{} (~{} tokens)", f.name, f.tokens);
+                    let _ = writeln!(
+                        out,
+                        "{prefix}{} (~{} tokens)",
+                        shown::path(&f.name),
+                        f.tokens
+                    );
                 } else {
                     let syms = symbols.join(", ");
                     let truncated = if syms.len() > 80 {
@@ -313,10 +323,15 @@ fn format_tree(
                     } else {
                         syms
                     };
-                    let _ = writeln!(out, "{prefix}{}: {truncated}", f.name);
+                    let _ = writeln!(out, "{prefix}{}: {truncated}", shown::path(&f.name));
                 }
             } else {
-                let _ = writeln!(out, "{prefix}{} (~{} tokens)", f.name, f.tokens);
+                let _ = writeln!(
+                    out,
+                    "{prefix}{} (~{} tokens)",
+                    shown::path(&f.name),
+                    f.tokens
+                );
             }
         }
     }
@@ -326,7 +341,12 @@ fn format_tree(
     for subdir in subdirs {
         let dir_name = subdir.file_name().and_then(|n| n.to_str()).unwrap_or("?");
         let total = totals.get(subdir).copied().unwrap_or(0);
-        let _ = writeln!(out, "{prefix}{dir_name}/ (~{} tokens)", fmt_tokens(total));
+        let _ = writeln!(
+            out,
+            "{prefix}{}/ (~{} tokens)",
+            shown::path(&dir_name),
+            fmt_tokens(total)
+        );
         format_tree(tree, totals, subdir, indent + 1, out);
     }
 }

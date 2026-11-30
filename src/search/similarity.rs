@@ -563,7 +563,7 @@ fn suggest(
                 || {
                     format!(
                         "{}  [filename] similarity {:.3}  candidate {:?}",
-                        hit.path.display(),
+                        tilth_core::shown::path(&hit.path),
                         hit.score,
                         hit.candidate
                     )
@@ -571,7 +571,7 @@ fn suggest(
                 |line| {
                     format!(
                         "{}:{}  similarity {:.3}  candidate {:?}",
-                        hit.path.display(),
+                        tilth_core::shown::path(&hit.path),
                         line,
                         hit.score,
                         hit.candidate
@@ -770,7 +770,7 @@ fn substring_suggestions(
             if !entries.is_empty() {
                 let summary = entries
                     .into_iter()
-                    .map(|(path, count)| format!("{} ({count})", path.display()))
+                    .map(|(path, count)| format!("{} ({count})", tilth_core::shown::path(&path)))
                     .collect::<Vec<_>>()
                     .join(", ");
                 let _ = write!(header, "\n> {label}: {summary}");

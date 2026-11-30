@@ -45,7 +45,7 @@ pub(super) fn calls(parsed: &ParsedFile) -> (Vec<Call>, Vec<String>) {
                 let node = capture.node;
                 if crate::lang::spec::spec(parsed.lang)
                     .callee_filter
-                    .is_some_and(|filter| !filter(&node))
+                    .is_some_and(|filter| !filter(&node, parsed.content.as_bytes()))
                 {
                     continue;
                 }

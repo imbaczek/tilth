@@ -4,6 +4,7 @@ use std::path::Path;
 use crate::budget;
 use crate::format::{noun, rel};
 use crate::types::estimate_tokens;
+use tilth_core::shown;
 
 use super::{
     ChangeType, CommitSummary, Conflict, DiffLine, DiffLineKind, FileOverlay, MatchConfidence,
@@ -257,7 +258,7 @@ pub(crate) fn format_function_detail(overlay: &FileOverlay, fn_name: &str) -> St
                 });
             return format!(
                 "# Diff: {} — `{fn_name}` not found in diff{why}",
-                overlay.path.display()
+                shown::path(&overlay.path)
             );
         }
         [one] => *one,
@@ -265,7 +266,7 @@ pub(crate) fn format_function_detail(overlay: &FileOverlay, fn_name: &str) -> St
             let names: Vec<String> = many.iter().map(|c| c.qualified_name()).collect();
             return format!(
                 "# Diff: {} — `{fn_name}` is ambiguous: {}. Name one as path:Type::{fn_name}",
-                overlay.path.display(),
+                shown::path(&overlay.path),
                 names.join(", ")
             );
         }
@@ -280,7 +281,7 @@ pub(crate) fn format_function_detail(overlay: &FileOverlay, fn_name: &str) -> St
     let _ = writeln!(
         out,
         "# Diff: {} — {marker} {name} (L{line}-{end_line})",
-        overlay.path.display()
+        shown::path(&overlay.path)
     );
     let _ = writeln!(out, "  {name} ({label})");
     write_signatures(&mut out, change);
@@ -469,7 +470,7 @@ fn format_symbol_line(change: &SymbolChange) -> String {
             }
         }
         ChangeType::Moved { old_path } | ChangeType::RenamedAndMoved { old_path, .. } => {
-            let _ = write!(s, "  (from {})", old_path.display());
+            let _ = write!(s, "  (from {})", tilth_core::shown::path(&old_path));
         }
         _ => {}
     }
@@ -651,7 +652,7 @@ pub(super) fn format_file_page(
         .count();
     let header = format!(
         "# Diff: {} — {touched} symbols touched, +{}/−{} lines",
-        overlay.path.display(),
+        tilth_core::shown::path(&overlay.path),
         overlay.added,
         overlay.removed
     );

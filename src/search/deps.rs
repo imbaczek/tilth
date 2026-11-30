@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::error::TilthError;
+use crate::format::rel;
 use crate::lang::detect_file_type;
 use crate::lang::outline::get_outline_entries;
 use crate::read::imports::{
@@ -25,6 +26,7 @@ const MAX_LOCAL_DEPENDENCIES: usize = 8;
 /// Result of a full dependency analysis for a single file.
 pub struct DepsResult {
     pub skipped_large: Vec<PathBuf>,
+    pub importable: bool,
     pub target: PathBuf,
     pub uses_local: Vec<LocalDep>,
     pub uses_external: Vec<String>,
@@ -47,6 +49,7 @@ pub struct LocalDep {
 /// A file that depends on the target, with symbol-level call detail.
 pub struct Dependent {
     pub import_lines: Vec<u32>,
+    pub same_package: bool,
     pub via: Option<PathBuf>,
     pub path: PathBuf,
     /// (`calling_function`, `called_symbol`, `line`) triples.
@@ -153,6 +156,7 @@ pub fn analyze_deps_with_options(
             searched_count: core.exported_count - core.unsearched.len(),
             target: core.target,
             skipped_large: core.skipped_large,
+            importable: core.importable,
             uses_local: core
                 .uses_local
                 .into_iter()
@@ -170,6 +174,7 @@ pub fn analyze_deps_with_options(
                     symbols: d.symbols,
                     is_test: d.is_test,
                     import_lines: d.import_lines,
+                    same_package: d.same_package,
                     via: d.via,
                 })
                 .collect(),
@@ -190,6 +195,7 @@ pub fn analyze_deps_with_options(
         // Non-code file: return empty deps gracefully.
         return Ok(DepsResult {
             skipped_large: Vec::new(),
+            importable: false,
             target: path.clone(),
             uses_local: Vec::new(),
             uses_external: Vec::new(),
@@ -215,6 +221,7 @@ pub fn analyze_deps_with_options(
             dependents_complete: !oversized,
             exported_count: 0,
             searched_count: 0,
+            importable: true,
             skipped_large: if oversized {
                 vec![path.clone()]
             } else {
@@ -398,6 +405,7 @@ pub fn analyze_deps_with_options(
                 pairs.dedup();
                 let is_test = is_test_file(&dep_path);
                 Dependent {
+                    same_package: false,
                     import_lines: vec![1],
                     via: None,
                     path: dep_path,
@@ -425,6 +433,7 @@ pub fn analyze_deps_with_options(
     let total_dependents = used_by.len();
 
     Ok(DepsResult {
+        importable: true,
         skipped_large: Vec::new(),
         target: path.clone(),
         uses_local,
@@ -512,6 +521,54 @@ fn find_importers_impl(
         .collect())
 }
 
+/// Dependents found by name only listed before the rest are counted, unless
+/// the caller asks for the full list or no import can name the target.
+const MAX_BY_NAME: usize = 5;
+
+/// How a dependent is known to reach the target.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Link {
+    /// One of its imports names the target.
+    Imports,
+    /// It is in the target's package, which needs no import.
+    SamePackage,
+    /// It calls a name the target defines, which another definition may own.
+    ByName,
+}
+
+impl Link {
+    /// In the order the lines counting unlisted dependents come.
+    const ALL: [Self; 3] = [Self::Imports, Self::SamePackage, Self::ByName];
+
+    fn of(dependent: &Dependent) -> Self {
+        if !dependent.import_lines.is_empty() {
+            Self::Imports
+        } else if dependent.same_package {
+            Self::SamePackage
+        } else {
+            Self::ByName
+        }
+    }
+
+    /// The mark on the dependent's first row.
+    const fn mark(self) -> &'static str {
+        match self {
+            Self::Imports => "imports it",
+            Self::SamePackage => "same package",
+            Self::ByName => "by name",
+        }
+    }
+
+    /// The dependents of this kind, in the line that counts unlisted ones.
+    const fn unlisted(self) -> &'static str {
+        match self {
+            Self::Imports => "importing it",
+            Self::SamePackage => "in its package",
+            Self::ByName => "by name only",
+        }
+    }
+}
+
 /// Format a `DepsResult` as a compact, readable string.
 ///
 /// Budget truncation priority (when `budget` tokens is too tight):
@@ -540,14 +597,20 @@ pub fn format_deps_with_options(
     } else {
         MAX_LOCAL_DEPENDENCIES.min(result.uses_local.len())
     };
-    let dependent_limit = if full {
-        result.used_by.len()
-    } else {
-        MAX_DEPENDENTS.min(result.used_by.len())
-    };
-    let (prod_deps, test_deps): (Vec<_>, Vec<_>) = result.used_by[..dependent_limit]
+    let (mut confirmed, mut by_name): (Vec<_>, Vec<_>) = result
+        .used_by
         .iter()
-        .partition(|d| !d.is_test);
+        .partition(|d| Link::of(d) != Link::ByName);
+    let by_name_count = by_name.len();
+    if !full {
+        confirmed.truncate(MAX_DEPENDENTS);
+        if result.importable {
+            by_name.truncate(MAX_BY_NAME);
+        }
+    }
+    let listed: Vec<_> = confirmed.into_iter().chain(by_name).collect();
+    let (prod_deps, test_deps): (Vec<_>, Vec<_>) =
+        listed.iter().copied().partition(|dep| !dep.is_test);
     let dep_count_label = if result.dependents_complete {
         dep_count.to_string()
     } else {
@@ -557,12 +620,7 @@ pub fn format_deps_with_options(
     // ── Build sections (full fidelity first) ─────────────────────────────────
 
     // Header
-    let rel_target = result
-        .target
-        .strip_prefix(scope)
-        .unwrap_or(&result.target)
-        .display()
-        .to_string();
+    let rel_target = rel(&result.target, scope);
     let header = format!(
         "# Deps: {} — {} local, {} external, {} dependent{}",
         rel_target,
@@ -572,15 +630,10 @@ pub fn format_deps_with_options(
         if dep_count == 1 { "" } else { "s" },
     );
 
-    let by_name = result
-        .used_by
-        .iter()
-        .filter(|d| d.import_lines.is_empty())
-        .count();
-    let header = if by_name == 0 {
+    let header = if by_name_count == 0 {
         header
     } else {
-        format!("{header}, {by_name} of them by name only\n\n> By name only: no import of the target was found; the call may reach another definition of the name.")
+        format!("{header}, {by_name_count} of them by name only\n\n> By name only: no import of the target was found; the call may reach another definition of the name.")
     };
     let uses_local_section = format_uses_local(&result.uses_local[..local_limit], scope, true);
     let uses_external_section = format_uses_external(&result.uses_external);
@@ -613,12 +666,9 @@ pub fn format_deps_with_options(
             "\n\n... and {hidden_local} more local dependencies"
         );
     }
-    let hidden_dependents = result.total_dependents.saturating_sub(dependent_limit);
-    if hidden_dependents > 0 {
-        let _ = write!(
-            barrel_note,
-            "\n\n... and {hidden_dependents} more dependents"
-        );
+    let omitted = unlisted_dependents(&result.used_by, &listed);
+    if !omitted.is_empty() {
+        let _ = write!(barrel_note, "\n\n{omitted}");
     }
 
     // Full output
@@ -721,6 +771,19 @@ fn is_valid_module_path(source: &str) -> bool {
 
 use crate::types::is_test_file;
 
+fn unlisted_dependents(all: &[Dependent], listed: &[&Dependent]) -> String {
+    Link::ALL
+        .into_iter()
+        .filter_map(|link| {
+            let total = all.iter().filter(|d| Link::of(d) == link).count();
+            let shown = listed.iter().filter(|d| Link::of(d) == link).count();
+            crate::format::and_more(total, shown)
+                .map(|more| format!("... {more} {}", link.unlisted()))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Format the "Uses (local)" section.
 fn format_uses_local(deps: &[LocalDep], scope: &Path, with_symbols: bool) -> String {
     if deps.is_empty() {
@@ -728,12 +791,7 @@ fn format_uses_local(deps: &[LocalDep], scope: &Path, with_symbols: bool) -> Str
     }
     let mut out = String::from("## Uses (local)");
     for dep in deps {
-        let rel = dep
-            .path
-            .strip_prefix(scope)
-            .unwrap_or(&dep.path)
-            .display()
-            .to_string();
+        let rel = rel(&dep.path, scope);
         if with_symbols && !dep.symbols.is_empty() {
             let _ = write!(out, "\n{:<30} {}", rel, dep.symbols.join(", "));
         } else {
@@ -765,12 +823,7 @@ fn format_used_by(deps: &[&Dependent], scope: &Path, heading: &str) -> String {
         if let Some(via) = &dep.via {
             let _ = writeln!(out, "  via {}", crate::format::rel(via, scope));
         }
-        let rel = dep
-            .path
-            .strip_prefix(scope)
-            .unwrap_or(&dep.path)
-            .display()
-            .to_string();
+        let rel = rel(&dep.path, scope);
         if dep.symbols.is_empty() {
             let _ = write!(out, "\n{rel} (imports file)");
             continue;
@@ -791,10 +844,14 @@ fn format_used_by(deps: &[&Dependent], scope: &Path, heading: &str) -> String {
             .map(|(caller, (line, syms))| (caller, line, syms))
             .collect();
         callers.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
-        for (caller, line, syms) in callers {
+        let how = Link::of(dep).mark();
+        for (i, (caller, line, syms)) in callers.into_iter().enumerate() {
             let loc = format!("{rel}:{line}");
             let joined = syms.join(", ");
             let _ = write!(out, "\n{loc:<30} {caller:<20} \u{2192} {joined}");
+            if i == 0 {
+                let _ = write!(out, " ({how})");
+            }
         }
     }
     out

@@ -737,7 +737,9 @@ fn resolve_js(dir: &Path, source: &str) -> Option<PathBuf> {
     }
     // Try extensions for extensionless imports.
     for ext in &[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"] {
-        let candidate = PathBuf::from(format!("{}{ext}", base.display()));
+        let mut candidate = base.as_os_str().to_os_string();
+        candidate.push(ext);
+        let candidate = PathBuf::from(candidate);
         if candidate.exists() {
             return Some(candidate);
         }

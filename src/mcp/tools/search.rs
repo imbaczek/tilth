@@ -422,7 +422,10 @@ fn search_callers_scopes(
             .as_object_mut()
             .ok_or("expected object arguments")?;
         object.remove("scopes");
-        object.insert("scope".into(), Value::String(scope.display().to_string()));
+        object.insert(
+            "scope".into(),
+            Value::String(scope.to_string_lossy().into_owned()),
+        );
         // Apply a single response budget after combining per-scope pages.
         object.insert("budget".into(), Value::from(crate::budget::DEFAULT_BUDGET));
         let output = match search_inner(&scoped_args, cache, session, bloom) {
@@ -435,7 +438,10 @@ fn search_callers_scopes(
                 format!("scope error: {error}")
             }
         };
-        outputs.push(format!("## Scope: {}\n{output}", scope.display()));
+        outputs.push(format!(
+            "## Scope: {}\n{output}",
+            tilth_core::shown::path(&scope)
+        ));
     }
     if successes == 0 {
         return Err(failures.join("\n"));
@@ -1089,8 +1095,8 @@ mod tests {
         );
         let scope_header = format!(
             "in scopes [{} (1), {} (1)]",
-            earlier.canonicalize().unwrap().display(),
-            later.canonicalize().unwrap().display()
+            tilth_core::shown::path(&earlier.canonicalize().unwrap()),
+            tilth_core::shown::path(&later.canonicalize().unwrap())
         );
         assert!(
             out.contains(&scope_header),
@@ -1300,7 +1306,7 @@ mod tests {
         let tmp = two_file_checkout();
         for scope in [
             "src/x.py".to_string(),
-            tmp.path().join("src/x.py").display().to_string(),
+            tmp.path().join("src/x.py").to_string_lossy().to_string(),
         ] {
             let out = run_search(
                 &serde_json::json!({"query":"needle", "root":tmp.path(), "scope":scope}),

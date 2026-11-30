@@ -6,10 +6,12 @@
 mod paging;
 pub(crate) use paging::{section_page, Section};
 
+use crate::format::rel;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use tilth_core::shown;
 
 use crate::error::TilthError;
 use crate::index::bloom::BloomFilterCache;
@@ -289,7 +291,7 @@ fn read_code_file(path: &Path) -> Result<(String, Lang), TilthError> {
     })?;
     let FileType::Code(lang) = detect_file_type(path) else {
         return Err(TilthError::InvalidQuery {
-            query: path.display().to_string(),
+            query: shown::path(path).to_string(),
             reason: "not a code file — grok needs source code".to_string(),
         });
     };
@@ -299,7 +301,7 @@ fn read_code_file(path: &Path) -> Result<(String, Lang), TilthError> {
     let cap = crate::read::full_read_size_cap();
     if meta.len() > cap {
         return Err(TilthError::InvalidQuery {
-            query: path.display().to_string(),
+            query: shown::path(path).to_string(),
             reason: format!(
                 "file too large for grok ({}B > {cap}B cap) — use tilth_search \"<symbol>\" for matches in this file",
                 meta.len()
@@ -314,7 +316,7 @@ fn read_code_file(path: &Path) -> Result<(String, Lang), TilthError> {
     // UTF-8 decode surface a raw "stream did not contain valid UTF-8" error.
     if crate::lang::detection::is_binary(&bytes) {
         return Err(TilthError::InvalidQuery {
-            query: path.display().to_string(),
+            query: shown::path(path).to_string(),
             reason: "binary or non-text file (null bytes in first 512B) — grok needs source; \
                      use tilth_search \"<symbol>\" for matches in this file"
                 .to_string(),
@@ -323,7 +325,7 @@ fn read_code_file(path: &Path) -> Result<(String, Lang), TilthError> {
     // Try the strict conversion first: it takes ownership of the buffer, so
     // the (near-universal) valid-UTF-8 case decodes without a second copy.
     let content = tilth_core::source::into_text(bytes).ok_or_else(|| TilthError::InvalidQuery {
-        query: path.display().to_string(),
+        query: tilth_core::shown::path(&path).to_string(),
         reason: "binary file cannot be parsed".into(),
     })?;
     let lang = crate::lang::refine_lang(lang, path, &content);
@@ -1792,7 +1794,7 @@ fn body_with_dedup(
     let _ = write!(
         preview,
         "// [{line_count}-line body shown earlier — {}:{}]",
-        target.path.display(),
+        shown::path(&target.path),
         target.start_line
     );
     preview
@@ -1850,7 +1852,7 @@ fn slice_body(content: &str, start_line: u32, end_line: u32, max_lines: usize) -
 )]
 pub fn format_grok(result: &GrokResult, scope: &Path) -> String {
     let mut out = String::new();
-    let target_rel = display_rel(&result.target.path, scope);
+    let target_rel = rel(&result.target.path, scope);
 
     // Header
     let _ = writeln!(
@@ -1906,7 +1908,7 @@ pub fn format_grok(result: &GrokResult, scope: &Path) -> String {
     // Delegate body — rendered immediately after the wrapper's own body
     // when the thin-wrapper predicate fired during assembly.
     if let Some((callee, callee_body)) = &result.delegate_body {
-        let callee_rel = display_rel(&callee.file, scope);
+        let callee_rel = rel(&callee.file, scope);
         let _ = writeln!(
             out,
             "\n## delegate body — {}:{}",
@@ -1935,7 +1937,7 @@ pub fn format_grok(result: &GrokResult, scope: &Path) -> String {
         }
         for (file, mut callees) in by_file {
             callees.sort_by_key(|c| c.start_line);
-            let _ = writeln!(out, "  {}", display_rel(file, scope));
+            let _ = writeln!(out, "  {}", rel(file, scope));
             for c in callees {
                 let sig = c.signature.as_deref().unwrap_or("");
                 let _ = writeln!(
@@ -1972,7 +1974,7 @@ pub fn format_grok(result: &GrokResult, scope: &Path) -> String {
         }
         for (file, mut callers) in by_file {
             callers.sort_by_key(|m| m.line);
-            let _ = writeln!(out, "  {}", display_rel(file, scope));
+            let _ = writeln!(out, "  {}", rel(file, scope));
             for m in callers {
                 let _ = writeln!(out, "    [{}]   in {}()", m.line, m.calling_function);
             }
@@ -2014,7 +2016,7 @@ pub fn format_grok(result: &GrokResult, scope: &Path) -> String {
             count_label(result.tests.len(), result.total_tests)
         );
         for t in &result.tests {
-            let r = display_rel(&t.path, scope);
+            let r = rel(&t.path, scope);
             let _ = writeln!(out, "{:<35} {}:{}", t.test_name, r, t.line);
         }
         if result.tests.len() < result.total_tests {
@@ -2049,7 +2051,7 @@ pub(super) fn write_oversized_callee_imports(out: &mut String, result: &GrokResu
         let _ = writeln!(
             out,
             "> callees may be defined in {} (over {limit_kb} KB, not parsed)",
-            display_rel(path, scope)
+            rel(path, scope)
         );
     }
 }
@@ -2060,14 +2062,6 @@ fn count_label(shown: usize, total: usize) -> String {
     } else {
         format!("{shown} of {total}")
     }
-}
-
-/// Render `path` relative to `scope` if possible, else the absolute path.
-fn display_rel(path: &Path, scope: &Path) -> String {
-    path.strip_prefix(scope)
-        .unwrap_or(path)
-        .display()
-        .to_string()
 }
 
 fn kind_label(kind: OutlineKind) -> &'static str {
@@ -2453,7 +2447,7 @@ mod tests {
         assert_eq!(resolve("target.rs:1", Some(root)).name, "scoped_target");
         assert_eq!(resolve("target.rs:1", None).name, "scoped_target");
         assert_eq!(resolve("scoped_target", Some(root)).name, "scoped_target");
-        let absolute = format!("{}:1", root.join("target.rs").display());
+        let absolute = format!("{}:1", root.join("target.rs").to_string_lossy());
         assert_eq!(resolve(&absolute, Some(root)).name, "root_target");
         let invalid =
             resolve_with_source_at_root("target.rs:1", &scope, Some(Path::new("relative")))
@@ -2466,7 +2460,7 @@ mod tests {
         assert!(
             missing
                 .to_string()
-                .contains(&root.join("missing.rs").display().to_string()),
+                .contains(&tilth_core::shown::path(&root.join("missing.rs")).to_string()),
             "{missing}"
         );
     }
@@ -2491,7 +2485,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = write_fixture(tmp.path(), "service.ts", "function Wrap(value: unknown) {}\nfunction makeDependency() {}\nfunction realWork() {}\nclass Service {\n @Wrap(makeDependency())\n method() { realWork(); }\n}\n");
         let result = grok(
-            &format!("{}:5", path.display()),
+            &format!("{}:5", path.to_string_lossy()),
             tmp.path(),
             &BloomFilterCache::default(),
             &crate::session::Session::default(),
@@ -2615,7 +2609,7 @@ mod tests {
         );
         for caps in [GrokCaps::default(), GrokCaps::full()] {
             let result = grok(
-                &format!("{}:1", target.display()),
+                &format!("{}:1", target.to_string_lossy()),
                 tmp.path(),
                 &BloomFilterCache::default(),
                 &crate::session::Session::default(),
@@ -2651,7 +2645,7 @@ mod tests {
                 "#[test]\nfn test_target() { target(); }\n",
             );
         }
-        let spec = format!("{}:1", target.display());
+        let spec = format!("{}:1", target.to_string_lossy());
         for caps in [GrokCaps::default(), GrokCaps::full()] {
             let result = grok(
                 &spec,
@@ -2766,6 +2760,35 @@ mod tests {
         assert_eq!(split_qualified("a::b::method"), "method");
     }
 
+    /// grok lists the callers of a name spelled with a trailing `!` or a
+    /// non-ASCII letter, which the callers pre-filter once dropped (#375).
+    #[test]
+    fn grok_lists_the_callers_of_a_bang_or_non_ascii_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_fixture(
+            tmp.path(),
+            "order.rb",
+            "class Order\n  def persist!\n    true\n  end\nend\n\norder.persist!\n",
+        );
+        write_fixture(
+            tmp.path(),
+            "uni.py",
+            "def größe():\n    return 1\n\ndef main():\n    return größe()\n",
+        );
+        for (spec, line) in [("persist!", 7), ("größe", 5)] {
+            let bloom = BloomFilterCache::default();
+            let session = crate::session::Session::default();
+            let result = grok(spec, tmp.path(), &bloom, &session, GrokCaps::default())
+                .unwrap_or_else(|e| panic!("{spec}: {e}"));
+            let lines: Vec<u32> = result.callers.iter().map(|m| m.line).collect();
+            assert_eq!(lines, [line], "{spec}");
+        }
+    }
+
+    /// grok and search mark an expanded definition in the session under one
+    /// line, so each shows the other's body as shown earlier. A definition
+    /// whose annotations, decorators or return type sit above its name line
+    /// was marked under two lines and inlined twice.
     #[test]
     fn split_qualified_no_separator_is_identity() {
         assert_eq!(split_qualified("method"), "method");
@@ -2893,7 +2916,7 @@ mod tests {
             write_fixture(tmp.path(), "index.ts", barrel);
             write_fixture(tmp.path(), "client.ts", client);
             let result = grok(
-                &format!("{}:2", target.display()), tmp.path(),
+                &format!("{}:2", target.to_string_lossy()), tmp.path(),
                 &BloomFilterCache::default(), &crate::session::Session::default(),
                 GrokCaps::default(),
             ).unwrap();
@@ -2929,7 +2952,7 @@ mod tests {
             write_fixture(tmp.path(), "singleton.ts", &format!("import {{ Service }} from './service'; class Other {{ create() {{}} }}\n{singleton}"));
             write_fixture(tmp.path(), "index.ts", barrel);
             write_fixture(tmp.path(), "client.ts", &format!("class Other {{ create() {{}} }}\n{client}"));
-            let result = grok(&format!("{}:2", target.display()), tmp.path(), &BloomFilterCache::default(), &crate::session::Session::default(), GrokCaps::default()).unwrap();
+            let result = grok(&format!("{}:2", target.to_string_lossy()), tmp.path(), &BloomFilterCache::default(), &crate::session::Session::default(), GrokCaps::default()).unwrap();
             assert_eq!(result.callers.iter().any(|c| c.path.ends_with("client.ts")), expected, "{singleton}\n{barrel}\n{client}");
         }
     }
@@ -2951,7 +2974,7 @@ mod tests {
             write_fixture(tmp.path(), &format!("client{i:02}.ts"), &format!("import {{ instance }} from './index';\nfunction caller{i}() {{ instance.create(); }}\n"));
         }
         let result = grok(
-            &format!("{}:2", target.display()),
+            &format!("{}:2", target.to_string_lossy()),
             tmp.path(),
             &BloomFilterCache::default(),
             &crate::session::Session::default(),
@@ -2985,7 +3008,7 @@ mod tests {
             "import { unrelated } from './consumer'; function create() {} create();\n",
         );
         let result = grok(
-            &format!("{}:1", target.display()),
+            &format!("{}:1", target.to_string_lossy()),
             tmp.path(),
             &BloomFilterCache::default(),
             &crate::session::Session::default(),
@@ -3014,7 +3037,7 @@ mod tests {
             "import { svc } from './singleton'; svc.create();\n",
         );
         let result = grok(
-            &format!("{}:2", target.display()),
+            &format!("{}:2", target.to_string_lossy()),
             tmp.path(),
             &BloomFilterCache::default(),
             &crate::session::Session::default(),
@@ -3047,7 +3070,7 @@ mod tests {
         let bloom = BloomFilterCache::default();
         let session = crate::session::Session::default();
         let result = grok(
-            &format!("{}:2", target.display()),
+            &format!("{}:2", target.to_string_lossy()),
             tmp.path(),
             &bloom,
             &session,
@@ -3076,7 +3099,7 @@ mod tests {
         let bloom = BloomFilterCache::default();
         let session = crate::session::Session::default();
         let result = grok(
-            &format!("{}:2", target.display()),
+            &format!("{}:2", target.to_string_lossy()),
             tmp.path(),
             &bloom,
             &session,
@@ -3104,7 +3127,7 @@ mod tests {
             );
             write_fixture(tmp.path(), "client.ts", &format!("import {{ Service }} from './service';\nclass Other {{ create() {{}} }}\nconst service = new Service();\nconst callback = {expression};\nexport function execute() {{ service.create(); }}\n"));
             let result = grok(
-                &format!("{}:2", target.display()),
+                &format!("{}:2", target.to_string_lossy()),
                 tmp.path(),
                 &BloomFilterCache::default(),
                 &crate::session::Session::default(),
@@ -3126,7 +3149,7 @@ mod tests {
         );
         write_fixture(tmp.path(), "client.ts", "import Default, * as ns from './service';\nexport function execute() { new ns.Service().create(); new Default().create(); }\n");
         let result = grok(
-            &format!("{}:2", target.display()),
+            &format!("{}:2", target.to_string_lossy()),
             tmp.path(),
             &BloomFilterCache::default(),
             &crate::session::Session::default(),
@@ -3164,7 +3187,7 @@ mod tests {
             "const { run } = require('./index');\nfunction execute() { run(); }\n",
         );
         let result = grok(
-            &format!("{}:1", target.display()),
+            &format!("{}:1", target.to_string_lossy()),
             tmp.path(),
             &BloomFilterCache::default(),
             &crate::session::Session::default(),
@@ -3197,7 +3220,7 @@ mod tests {
             "import { Service } from './service';\nclass Other { create() {} }\nclass Client {\n constructor(private service: Other) {}\n run() { const service = new Service(); this.service.create(); }\n}\n",
         );
         let result = grok(
-            &format!("{}:2", target.display()),
+            &format!("{}:2", target.to_string_lossy()),
             tmp.path(),
             &BloomFilterCache::default(),
             &crate::session::Session::default(),
@@ -3228,7 +3251,7 @@ mod tests {
             "import S from './service';\nconst service = new S();\nservice.create();\n",
         );
         let result = grok(
-            &format!("{}:2", target.display()),
+            &format!("{}:2", target.to_string_lossy()),
             tmp.path(),
             &BloomFilterCache::default(),
             &crate::session::Session::default(),
@@ -3255,7 +3278,7 @@ mod tests {
             "import * as NS from './service';\nconst service = new NS.Service();\nservice.create();\n",
         );
         let result = grok(
-            &format!("{}:2", target.display()),
+            &format!("{}:2", target.to_string_lossy()),
             tmp.path(),
             &BloomFilterCache::default(),
             &crate::session::Session::default(),
@@ -3292,7 +3315,7 @@ mod tests {
             "import { Service } from './index';\nconst service = new Service();\nservice.create();\n",
         );
         let result = grok(
-            &format!("{}:2", target.display()),
+            &format!("{}:2", target.to_string_lossy()),
             tmp.path(),
             &BloomFilterCache::default(),
             &crate::session::Session::default(),
@@ -3333,7 +3356,7 @@ mod tests {
         let bloom = BloomFilterCache::default();
         let session = crate::session::Session::default();
         let result = grok(
-            &format!("{}:2", target.display()),
+            &format!("{}:2", target.to_string_lossy()),
             tmp.path(),
             &bloom,
             &session,
@@ -3781,6 +3804,10 @@ fn integration_calls_target() {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Windows prints relative paths with backslashes, #426"
+    )]
     fn format_grok_renders_full_sections() {
         let tmp = tempfile::tempdir().unwrap();
         let lib = "\
@@ -4112,6 +4139,10 @@ fn h() {}
     // ── GROK-GROUP tests ───────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Windows prints relative paths with backslashes, #426"
+    )]
     fn format_groups_callers_by_file() {
         // The fixture from existing tests already produces 1 caller in 1 file.
         // Verify the rendered output uses the grouped shape (file header + indented sites).
@@ -4148,6 +4179,10 @@ pub fn caller_b() { target(); }
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Windows prints relative paths with backslashes, #426"
+    )]
     fn format_groups_callees_by_file() {
         // target_fn calls helper (same file) and peer (same file). Verify
         // the single file header collapses both callees under it.

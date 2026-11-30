@@ -241,6 +241,163 @@ fn parse_pattern(query: &str) -> (&str, bool) {
     }
 }
 
+/// Does a file over the size limit hold a match of `check`? The walkers
+/// skip such a file without parsing it, and this check is what lets the
+/// result name it instead of leaving it out in silence. It streams the
+/// file through [`tilth_core::source::file_holds`]. `check` comes from
+/// [`size_check_matcher`], so it matches within a line, as the line search
+/// does; a match longer than `REGEX_OVERLAP` across a window's cut is not
+/// seen.
+pub(crate) fn oversized_holds(path: &Path, check: &grep_regex::RegexMatcher) -> bool {
+    use grep_matcher::Matcher as _;
+    tilth_core::source::file_holds(path, REGEX_OVERLAP, |window, from| {
+        let found = check.find_at(window, from).ok().flatten()?;
+        Some(found.start()..found.end())
+    })
+}
+
+/// The longest regex match the size check finds across a window's cut.
+const REGEX_OVERLAP: usize = 64 << 10;
+
+/// `pattern` as the size check runs it: over a window of many lines, with
+/// `^` and `$` at each line's ends and no match across a newline, which is
+/// how the line search reads it. `None` when the pattern needs a newline,
+/// which no line holds.
+pub(crate) fn size_check_matcher(pattern: &str) -> Option<grep_regex::RegexMatcher> {
+    grep_regex::RegexMatcherBuilder::new()
+        .multi_line(true)
+        .line_terminator(Some(b'\n'))
+        .build(pattern)
+        .ok()
+}
+
+/// Add `path` to a walker's shared list.
+pub(crate) fn record(list: &std::sync::Mutex<Vec<PathBuf>>, path: &Path) {
+    list.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(path.to_path_buf());
+}
+
+/// A walker's shared list, taken and sorted so the output does not depend on
+/// thread timing.
+pub(crate) fn sorted(list: std::sync::Mutex<Vec<PathBuf>>) -> Vec<PathBuf> {
+    let mut paths = list
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    paths.sort();
+    paths
+}
+
+/// A result's header, by the one rule both renderers share.
+fn result_header(result: &SearchResult) -> String {
+    format::search_header(
+        &result.query,
+        &result.scope,
+        result.matches.len(),
+        result.total_found,
+        result.definitions,
+        result.usages,
+        result.usages_by_qualified_text,
+    )
+}
+
+/// The notes under a result: where else a qualified name is defined, and
+/// the files the walk skipped for size although they hold what it looked
+/// for. Empty when there is nothing to say.
+fn skipped_large_note(result: &SearchResult) -> String {
+    let mut note = other_owners_note(result);
+    let held = names_phrase([result.skipped_for.as_str()]);
+    if let Some(skipped) = skipped_files_note(&result.skipped_large, &held, &result.scope) {
+        note.push_str("\n\n> ");
+        note.push_str(&skipped);
+    }
+    note
+}
+
+/// The note for a qualified query whose owner holds no definition of the
+/// name: where the name is defined instead. Empty when there is nothing to
+/// say.
+fn other_owners_note(result: &SearchResult) -> String {
+    let (Some(owner), name) = tilth_core::search::scope::split_qualified(&result.query) else {
+        return String::new();
+    };
+    // Only free definitions of the name: the qualifier is no type that holds
+    // the wrong one (`res` in `res.send` is a variable), so there is no
+    // owner to correct.
+    if result.other_owners.iter().all(|o| o.owner.is_none()) {
+        return String::new();
+    }
+    format!(
+        "\n\n> No `{name}` is defined in `{owner}`. Definitions of `{name}`: {}",
+        owner_candidates(&result.query, &result.other_owners, &result.scope)
+    )
+}
+
+/// The definitions in `others`, each written as the qualified name the
+/// query's own separator would give it, with its place: `A::run (m.rs:3)`,
+/// or `run (m.rs:5)` for one at the top level. The first five are listed.
+pub(crate) fn owner_candidates(
+    query: &str,
+    others: &[crate::types::OtherOwner],
+    scope: &Path,
+) -> String {
+    const SHOWN: usize = 5;
+    let name = tilth_core::search::scope::split_qualified(query).1;
+    let sep = if query.ends_with(&format!("::{name}")) {
+        "::"
+    } else {
+        "."
+    };
+    let listed = others.iter().map(|o| {
+        let place = format!("{}:{}", rel(&o.path, scope), o.line);
+        o.owner.as_ref().map_or_else(
+            || format!("{name} ({place})"),
+            |owner| format!("{owner}{sep}{name} ({place})"),
+        )
+    });
+    format::capped_list(listed, SHOWN)
+}
+
+/// The sentence that names the files a walk skipped for size although they
+/// contain `held`, relative to `scope`: "1 file over 500 KB contains `run`
+/// and was not searched: big.rs". `None` when there are none. Each caller
+/// sets the sentence in its own output.
+pub(crate) fn skipped_files_note(skipped: &[PathBuf], held: &str, scope: &Path) -> Option<String> {
+    const SHOWN: usize = 5;
+    if skipped.is_empty() {
+        return None;
+    }
+    let files = format::capped_list(skipped.iter().map(|p| rel(p, scope)), SHOWN);
+    let (count, contains, was) = match skipped.len() {
+        1 => ("1 file".to_string(), "contains", "was"),
+        n => (format!("{n} files"), "contain", "were"),
+    };
+    Some(format!(
+        "{count} over {} {contains} {held} and {was} not searched: {files}",
+        tilth_core::source::max_file_size_label(),
+    ))
+}
+
+/// `names`, sorted, as a phrase in backticks: "`a`", "`a` or `b`",
+/// "`a`, `b` or `c`", and past three, "`a`, `b`, `c` or 2 other names".
+pub(crate) fn names_phrase<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    const SHOWN: usize = 3;
+    let mut names: Vec<&str> = names.into_iter().collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut quoted: Vec<String> = names.iter().take(SHOWN).map(|n| format!("`{n}`")).collect();
+    let last = match names.len().saturating_sub(SHOWN) {
+        0 => quoted.pop(),
+        1 => Some("1 other name".to_string()),
+        others => Some(format!("{others} other names")),
+    };
+    match last {
+        Some(last) if quoted.is_empty() => last,
+        Some(last) => format!("{} or {last}", quoted.join(", ")),
+        None => String::new(),
+    }
+}
+
 /// Get `file_lines` estimate and mtime from metadata. One `stat()` per file.
 pub(crate) fn file_metadata(path: &Path) -> (u32, SystemTime) {
     std::fs::metadata(path).map_or((0, SystemTime::UNIX_EPOCH), |meta| {
@@ -658,20 +815,13 @@ fn format_multi_symbol_scope_results(
     }
     let mut prelude = String::from("# Search: multiple symbols\n\n## Scope errors\n");
     for (scope, error) in scope_errors {
-        let _ = writeln!(prelude, "- {}: {error}", scope.display());
+        let _ = writeln!(prelude, "- {}: {error}", tilth_core::shown::path(&scope));
     }
     Ok(format!("{}\n\n{joined}", prelude.trim_end()))
 }
 
 fn one_root_multi_symbol_header(result: &SearchResult) -> String {
-    let mut header = format::search_header(
-        &result.query,
-        &result.scope,
-        result.matches.len(),
-        result.total_found,
-        result.definitions,
-        result.usages,
-    );
+    let mut header = result_header(result);
     if matches!(
         result.count_estimate,
         crate::types::CountEstimate::Observed { .. }
@@ -763,7 +913,7 @@ fn search_header_for_scopes(result: &SearchResult, scopes: &[PathBuf]) -> String
                         || path.canonicalize().unwrap_or_else(|_| path.clone()) == canonical
                 })
                 .map_or_else(|| "error".to_string(), |(_, count)| count.to_string());
-            format!("{} ({count})", scope.display())
+            format!("{} ({count})", tilth_core::shown::path(&scope))
         })
         .collect::<Vec<_>>()
         .join(", ");
@@ -1520,16 +1670,7 @@ fn format_search_result_impl(
     report_total: bool,
 ) -> Result<String, TilthError> {
     let mut header = searched_scopes.map_or_else(
-        || {
-            format::search_header(
-                &result.query,
-                &result.scope,
-                result.matches.len(),
-                result.total_found,
-                result.definitions,
-                result.usages,
-            )
-        },
+        || result_header(result),
         |scopes| search_header_for_scopes(result, scopes),
     );
     if matches!(
@@ -1555,7 +1696,12 @@ fn format_search_result_impl(
     if !result.scope_errors.is_empty() {
         out.push_str("\n\n## Scope errors");
         for failure in &result.scope_errors {
-            let _ = write!(out, "\n- {}: {}", failure.scope.display(), failure.error);
+            let _ = write!(
+                out,
+                "\n- {}: {}",
+                tilth_core::shown::path(&failure.scope),
+                failure.error
+            );
         }
     }
     let mut expand_remaining = expand;
@@ -2114,7 +2260,7 @@ fn format_glob_result(result: &glob::GlobResult, scope: &Path) -> Result<String,
     let header = format!(
         "# Glob: \"{}\" in {} — {} files",
         result.pattern,
-        scope.display(),
+        tilth_core::shown::path(&scope),
         result.files.len()
     );
 
@@ -2306,7 +2452,7 @@ pub(crate) fn search_glob_page(
     let result = glob::search_with_page(pattern, scope, Some(page))?;
     let mut output = format!(
         "# Glob: \"{pattern}\" in {}\n\n{}",
-        scope.display(),
+        tilth_core::shown::path(&scope),
         page.summary(result.total_found, "files")
     );
     if result.total_found == 0 && !result.available_extensions.is_empty() {
@@ -2324,119 +2470,6 @@ pub(crate) fn search_glob_page(
     }
     page.append_navigation(&mut output, result.total_found, false);
     Ok(output)
-}
-
-pub(crate) fn skipped_files_note(skipped: &[PathBuf], held: &str, scope: &Path) -> Option<String> {
-    const SHOWN: usize = 5;
-    if skipped.is_empty() {
-        return None;
-    }
-    let files = format::capped_list(skipped.iter().map(|p| rel(p, scope)), SHOWN);
-    let (count, contains, was) = match skipped.len() {
-        1 => ("1 file".to_string(), "contains", "was"),
-        n => (format!("{n} files"), "contain", "were"),
-    };
-    Some(format!(
-        "{count} over {} {contains} {held} and {was} not searched: {files}",
-        tilth_core::source::max_file_size_label(),
-    ))
-}
-pub(crate) fn names_phrase<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
-    const SHOWN: usize = 3;
-    let mut names: Vec<&str> = names.into_iter().collect();
-    names.sort_unstable();
-    names.dedup();
-    let mut quoted: Vec<String> = names.iter().take(SHOWN).map(|n| format!("`{n}`")).collect();
-    let last = match names.len().saturating_sub(SHOWN) {
-        0 => quoted.pop(),
-        1 => Some("1 other name".to_string()),
-        others => Some(format!("{others} other names")),
-    };
-    match last {
-        Some(last) if quoted.is_empty() => last,
-        Some(last) => format!("{} or {last}", quoted.join(", ")),
-        None => String::new(),
-    }
-}
-
-pub(crate) fn oversized_holds(path: &Path, check: &grep_regex::RegexMatcher) -> bool {
-    use grep_matcher::Matcher as _;
-    tilth_core::source::file_holds(path, REGEX_OVERLAP, |window, from| {
-        let found = check.find_at(window, from).ok().flatten()?;
-        Some(found.start()..found.end())
-    })
-}
-
-const REGEX_OVERLAP: usize = 64 << 10;
-
-pub(crate) fn size_check_matcher(pattern: &str) -> Option<grep_regex::RegexMatcher> {
-    grep_regex::RegexMatcherBuilder::new()
-        .multi_line(true)
-        .line_terminator(Some(b'\n'))
-        .build(pattern)
-        .ok()
-}
-
-pub(crate) fn record(list: &std::sync::Mutex<Vec<PathBuf>>, path: &Path) {
-    list.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(path.to_path_buf());
-}
-
-pub(crate) fn sorted(list: std::sync::Mutex<Vec<PathBuf>>) -> Vec<PathBuf> {
-    let mut paths = list
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    paths.sort();
-    paths
-}
-
-fn other_owners_note(result: &SearchResult) -> String {
-    let (Some(owner), name) = tilth_core::search::scope::split_qualified(&result.query) else {
-        return String::new();
-    };
-    // Only free definitions of the name: the qualifier is no type that holds
-    // the wrong one (`res` in `res.send` is a variable), so there is no
-    // owner to correct.
-    if result.other_owners.iter().all(|o| o.owner.is_none()) {
-        return String::new();
-    }
-    format!(
-        "\n\n> No `{name}` is defined in `{owner}`. Definitions of `{name}`: {}",
-        owner_candidates(&result.query, &result.other_owners, &result.scope)
-    )
-}
-
-pub(crate) fn owner_candidates(
-    query: &str,
-    others: &[crate::types::OtherOwner],
-    scope: &Path,
-) -> String {
-    const SHOWN: usize = 5;
-    let name = tilth_core::search::scope::split_qualified(query).1;
-    let sep = if query.ends_with(&format!("::{name}")) {
-        "::"
-    } else {
-        "."
-    };
-    let listed = others.iter().map(|o| {
-        let place = format!("{}:{}", rel(&o.path, scope), o.line);
-        o.owner.as_ref().map_or_else(
-            || format!("{name} ({place})"),
-            |owner| format!("{owner}{sep}{name} ({place})"),
-        )
-    });
-    format::capped_list(listed, SHOWN)
-}
-
-fn skipped_large_note(result: &SearchResult) -> String {
-    let mut note = other_owners_note(result);
-    let held = names_phrase([result.skipped_for.as_str()]);
-    if let Some(skipped) = skipped_files_note(&result.skipped_large, &held, &result.scope) {
-        note.push_str("\n\n> ");
-        note.push_str(&skipped);
-    }
-    note
 }
 
 const CALLS_SHOWN: usize = 8;
@@ -2679,6 +2712,7 @@ mod tests {
             total_found: 2,
             definitions: 0,
             usages: 2,
+            usages_by_qualified_text: false,
             facet_totals: crate::types::FacetTotals {
                 usages_cross: 2,
                 ..Default::default()
@@ -2723,6 +2757,7 @@ mod tests {
                 total_found: 1,
                 definitions: 0,
                 usages: 1,
+                usages_by_qualified_text: false,
                 facet_totals: crate::types::FacetTotals {
                     usages_cross: 1,
                     ..Default::default()
@@ -2805,7 +2840,12 @@ mod tests {
         let all = walk_paths(&scope, None);
         let exts = extensions(&all);
         assert!(exts.contains("rs"), "expected .rs files, got {exts:?}");
-        assert_ne!(all.len(), 0, "no files walked under {}", scope.display());
+        assert_ne!(
+            all.len(),
+            0,
+            "no files walked under {}",
+            tilth_core::shown::path(&scope)
+        );
     }
 
     #[test]
@@ -2930,7 +2970,7 @@ mod tests {
                 p.extension().and_then(|e| e.to_str()),
                 Some("rs"),
                 "non-.rs file leaked through whitelist: {}",
-                p.display()
+                tilth_core::shown::path(&p)
             );
         }
     }
@@ -2944,7 +2984,7 @@ mod tests {
                 p.extension().and_then(|e| e.to_str()),
                 Some("rs"),
                 ".rs file leaked through negation: {}",
-                p.display()
+                tilth_core::shown::path(&p)
             );
         }
     }
@@ -3020,7 +3060,7 @@ mod tests {
             assert!(
                 p.starts_with(&src_dir),
                 "file outside src/ leaked: {}",
-                p.display()
+                tilth_core::shown::path(&p)
             );
         }
     }
@@ -3048,7 +3088,7 @@ mod tests {
                 m.path.extension().and_then(|e| e.to_str()),
                 Some("rs"),
                 "non-.rs match leaked: {}",
-                m.path.display()
+                tilth_core::shown::path(&m.path)
             );
         }
     }
@@ -3071,7 +3111,7 @@ mod tests {
                 m.path.extension().and_then(|e| e.to_str()),
                 Some("rs"),
                 "non-.rs match in symbol search: {}",
-                m.path.display()
+                tilth_core::shown::path(&m.path)
             );
         }
     }
@@ -3104,7 +3144,7 @@ mod tests {
         assert!(
             first.path.ends_with("later/lib.rs"),
             "first match should come from later scope: {}",
-            first.path.display()
+            tilth_core::shown::path(&first.path)
         );
     }
 
@@ -3144,7 +3184,7 @@ mod tests {
                 c.path.extension().and_then(|e| e.to_str()),
                 Some("rs"),
                 "non-.rs caller leaked: {}",
-                c.path.display()
+                tilth_core::shown::path(&c.path)
             );
         }
     }
@@ -3626,6 +3666,7 @@ mod tests {
             total_found: 120,
             definitions: 0,
             usages: 120,
+            usages_by_qualified_text: false,
             facet_totals: crate::types::FacetTotals {
                 usages_local: 40,
                 usages_cross: 60,
@@ -3658,6 +3699,7 @@ mod tests {
             total_found: 3,
             definitions: 0,
             usages: 3,
+            usages_by_qualified_text: false,
             facet_totals: crate::types::FacetTotals {
                 tests: 3,
                 ..Default::default()

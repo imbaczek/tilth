@@ -140,7 +140,12 @@ fn render(
     if !result.scope_errors.is_empty() {
         out.push_str("\n\n## Scope errors\n");
         for failure in &result.scope_errors {
-            let _ = writeln!(out, "- {}: {}", failure.scope.display(), failure.error);
+            let _ = writeln!(
+                out,
+                "- {}: {}",
+                tilth_core::shown::path(&failure.scope),
+                failure.error
+            );
         }
     }
     // `collect` retains at least the requested prefix; offset beyond total is empty.

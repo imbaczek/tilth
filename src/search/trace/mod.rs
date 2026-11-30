@@ -229,7 +229,7 @@ fn collect_source_paths(
     scope: &Path,
     issues: &mut Issues,
 ) -> Result<Vec<std::path::PathBuf>, String> {
-    std::fs::read_dir(scope).map_err(|e| format!("{}: {e}", scope.display()))?;
+    std::fs::read_dir(scope).map_err(|e| format!("{}: {e}", tilth_core::shown::path(&scope)))?;
     let mut paths = Vec::new();
     let mut seen = HashSet::new();
     let mut builder = crate::search::base_walk_builder(scope);
@@ -673,7 +673,7 @@ fn resolve(graph: &Graph, target: &str, scope: &Path) -> Vec<usize> {
                 node.path
                     .strip_prefix(scope)
                     .unwrap_or(&node.path)
-                    .display(),
+                    .to_string_lossy(),
                 node.entry.start_line
             );
             let alias = typescript::supported(node.parsed.lang)
@@ -690,10 +690,7 @@ fn label(graph: &Graph, id: usize, scope: &Path) -> String {
     format!(
         "{}  {}:{}",
         node.qualified,
-        node.path
-            .strip_prefix(scope)
-            .unwrap_or(&node.path)
-            .display(),
+        tilth_core::shown::path(node.path.strip_prefix(scope).unwrap_or(&node.path)),
         node.entry.start_line
     )
 }
@@ -816,7 +813,7 @@ fn render_graph(mut graph: Graph, scope: &Path, request: Request<'_>) -> Result<
         request.from,
         request.direction,
         request.depth,
-        scope.display()
+        tilth_core::shown::path(&scope)
     );
     let start = match endpoint(&graph, request.from, scope) {
         Ok(id) => id,
@@ -902,7 +899,7 @@ fn render_graph(mut graph: Graph, scope: &Path, request: Request<'_>) -> Result<
             "{} -> {}\n  call site {}:{} [by-name]",
             label(&graph, edge.from, scope),
             label(&graph, edge.to, scope),
-            site.display(),
+            tilth_core::shown::path(&site),
             edge.line
         );
     }

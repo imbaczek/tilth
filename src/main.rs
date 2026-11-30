@@ -587,12 +587,15 @@ fn main() {
                 let mut outputs = Vec::new();
                 for root in &roots {
                     if !root.is_dir() {
-                        tilth::diagnostic!("overview scope is not a directory: {}", root.display());
+                        tilth::diagnostic!(
+                            "overview scope is not a directory: {}",
+                            tilth_core::shown::path(&root)
+                        );
                         process::exit(1);
                     }
                     let summary = tilth::overview::fingerprint_page(root, recursive, offset, limit);
                     outputs.push(if roots.len() > 1 {
-                        format!("## {}\n{summary}", root.display())
+                        format!("## {}\n{summary}", tilth_core::shown::path(&root))
                     } else {
                         summary
                     });
@@ -786,7 +789,7 @@ fn main() {
                     ),
                 )
                 .map_err(|reason| tilth::error::TilthError::InvalidQuery {
-                    query: scope.display().to_string(),
+                    query: tilth_core::shown::path(&scope).to_string(),
                     reason,
                 })
             } else {
@@ -1086,7 +1089,10 @@ where
     let mut failures = Vec::new();
     for scope in scopes {
         match run(scope) {
-            Ok(output) => outputs.push(format!("# Scope: {}\n\n{output}", scope.display())),
+            Ok(output) => outputs.push(format!(
+                "# Scope: {}\n\n{output}",
+                tilth_core::shown::path(&scope)
+            )),
             Err(error) => failures.push(tilth::error::ScopeError {
                 scope: scope.clone(),
                 error,
@@ -1112,7 +1118,12 @@ where
     let mut prelude = format!("# Search: \"{query}\"\n\n## Scope errors\n");
     for failure in failures {
         use std::fmt::Write as _;
-        let _ = writeln!(prelude, "- {}: {}", failure.scope.display(), failure.error);
+        let _ = writeln!(
+            prelude,
+            "- {}: {}",
+            tilth_core::shown::path(&failure.scope),
+            failure.error
+        );
     }
     Ok(apply_optional_budget(
         format!("{}\n\n{results}", prelude.trim_end()),
@@ -1137,13 +1148,13 @@ fn cli_scope(
         .map_err(|source| tilth::error::scope_io_error(raw, source))?;
     tilth::refuse_file_scope(raw, &scope, hint).map_err(|reason| {
         tilth::error::TilthError::InvalidQuery {
-            query: raw.display().to_string(),
+            query: tilth_core::shown::path(&raw).to_string(),
             reason,
         }
     })?;
     if !scope.is_dir() {
         return Err(tilth::error::TilthError::InvalidQuery {
-            query: raw.display().to_string(),
+            query: tilth_core::shown::path(&raw).to_string(),
             reason: "scope must be a directory".into(),
         });
     }

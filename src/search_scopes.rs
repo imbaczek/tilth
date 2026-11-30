@@ -46,7 +46,7 @@ fn expand_glob(
         .literal_separator(true)
         .build()
         .map_err(|error| TilthError::InvalidQuery {
-            query: scope.display().to_string(),
+            query: tilth_core::shown::path(&scope).to_string(),
             reason: format!("invalid scope glob: {error}"),
         })?
         .compile_matcher();
@@ -58,12 +58,12 @@ fn expand_glob(
         *scanned_entries += 1;
         if *scanned_entries > MAX_SCAN_ENTRIES {
             return Err(TilthError::InvalidQuery {
-                query: scope.display().to_string(),
+                query: tilth_core::shown::path(&scope).to_string(),
                 reason: "scope glob scan limit reached; use a narrower scope".into(),
             });
         }
         let entry = entry.map_err(|error| TilthError::InvalidQuery {
-            query: scope.display().to_string(),
+            query: tilth_core::shown::path(&scope).to_string(),
             reason: error.to_string(),
         })?;
         if entry.depth() > 0
@@ -84,7 +84,7 @@ fn expand_glob(
             *expanded_paths += 1;
             if *expanded_paths > MAX_EXPANDED_SCOPES {
                 return Err(TilthError::InvalidQuery {
-                    query: scope.display().to_string(),
+                    query: tilth_core::shown::path(&scope).to_string(),
                     reason: "scope glob matched too many paths; use a narrower scope".into(),
                 });
             }

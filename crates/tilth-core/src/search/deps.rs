@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::error::TilthError;
-use crate::imports::{extract_imports, is_external, resolve_import};
+use crate::imports::{
+    can_be_imported, declared_package, is_external, references, resolves_imports, Reference,
+};
 use crate::lang::detect_file_type_with_content;
 use crate::lang::outline::get_outline_entries;
 use crate::search::callees::{extract_callee_names, resolve_callees};
@@ -42,6 +44,11 @@ pub struct DepsResult {
     /// more than `MAX_EXPORTED_SYMBOLS` (see there for the order). Empty
     /// when every name was searched.
     pub unsearched: Vec<String>,
+    /// Whether an import tilth resolves can name the target, so a
+    /// dependent no import confirms is one found by name only. Where none
+    /// can (Go, Java, a C source file), nothing tells a dependent found by
+    /// name from a real one.
+    pub importable: bool,
 }
 
 /// A local file dependency with the symbols used from it.
@@ -66,6 +73,11 @@ pub struct Dependent {
     /// re-exports it (`index.ts`, `__init__.py`, `export … from`). `None`
     /// when the file imports the target itself, or only calls it.
     pub via: Option<PathBuf>,
+    /// The file is in the target's package, so it reaches the target's
+    /// names without an import: in Go, a file of the same directory with
+    /// the same `package` clause; in Java, Kotlin and Scala, a file of any
+    /// of the three that declares the same package.
+    pub same_package: bool,
 }
 
 /// Analyse the dependency graph for `path` within `scope`, walking it as
@@ -126,6 +138,7 @@ pub fn analyze_deps_with_options(
             skipped_large: Vec::new(),
             exported_count: 0,
             unsearched: Vec::new(),
+            importable: false,
         });
     };
 
@@ -142,7 +155,7 @@ pub fn analyze_deps_with_options(
             // is used as `parsePlan`. Other export entries (`export * from`,
             // `export default <expr>`) name nothing.
             OutlineKind::Export => {
-                if entry.signature.is_some() && is_identifier(&entry.name) {
+                if entry.signature.is_some() && lang.names().is_name(&entry.name) {
                     all_names.push(entry.name.clone());
                 }
             }
@@ -195,19 +208,20 @@ pub fn analyze_deps_with_options(
 
     // Merge in import-resolved files (may not have resolved callees if symbols
     // weren't matched, but the import relationship itself is meaningful)
-    let imports = extract_imports(&content, lang);
     let mut external_set: HashSet<String> = HashSet::new();
-    for import in &imports {
-        let local = resolve_import(path, lang, import);
+    for reference in references(&content, lang) {
+        let local = reference.resolve(path, lang);
         if !local.is_empty() {
             for import_path in local {
                 local_by_file.entry(import_path).or_default();
             }
-        } else if is_external(&import.source, lang)
-            && !is_stdlib(&import.source, lang)
-            && is_valid_module_path(&import.source)
-        {
-            external_set.insert(import.source.clone());
+        } else if let Reference::Import { import, .. } = reference {
+            if is_external(&import.source, lang)
+                && !is_stdlib(&import.source, lang)
+                && is_valid_module_path(&import.source)
+            {
+                external_set.insert(import.source);
+            }
         }
     }
 
@@ -255,6 +269,7 @@ pub fn analyze_deps_with_options(
                 is_test,
                 import_lines: Vec::new(),
                 via: None,
+                same_package: false,
             })
         })?;
         let by_path: HashMap<PathBuf, Dependent> = found
@@ -288,12 +303,19 @@ pub fn analyze_deps_with_options(
                 symbols: Vec::new(),
                 import_lines: Vec::new(),
                 via: None,
+                same_package: false,
             });
         dependent.import_lines.extend(importer.lines);
         dependent.import_lines.sort_unstable();
         dependent.import_lines.dedup();
         if dependent.via.is_none() {
             dependent.via = importer.via;
+        }
+    }
+
+    if let Some(package) = declared_package(&content, lang) {
+        for dependent in found_by_path.values_mut() {
+            dependent.same_package = in_package(&dependent.path, path, lang, &package);
         }
     }
 
@@ -317,7 +339,26 @@ pub fn analyze_deps_with_options(
         skipped_large,
         exported_count,
         unsearched,
+        importable: can_be_imported(path, lang),
     })
+}
+
+/// Whether `file` is in `package`, the one `target`, of `lang`, declares:
+/// for Go, in the target's directory; for Java, Kotlin and Scala, anywhere,
+/// since the three share packages on the JVM.
+fn in_package(file: &Path, target: &Path, lang: Lang, package: &str) -> bool {
+    let jvm = |l: Lang| matches!(l, Lang::Java | Lang::Kotlin | Lang::Scala);
+    let Ok(Some(content)) = crate::source::read_source(file) else {
+        return false;
+    };
+    let FileType::Code(file_lang) = detect_file_type_with_content(file, &content) else {
+        return false;
+    };
+    let shares = match lang {
+        Lang::Go => file_lang == Lang::Go && file.parent() == target.parent(),
+        _ => jvm(lang) && jvm(file_lang),
+    };
+    shares && declared_package(&content, file_lang).as_deref() == Some(package)
 }
 
 /// A file found to import one of the files it was searched for.
@@ -487,20 +528,11 @@ fn imports_one_of(
     keep: &(dyn Fn(&str) -> bool + Sync),
     through: bool,
 ) -> ImportScan {
-    let importable = matches!(
+    let resolvable = matches!(
         crate::lang::detect_file_type(file),
-        FileType::Code(
-            Lang::Rust
-                | Lang::TypeScript
-                | Lang::Tsx
-                | Lang::JavaScript
-                | Lang::Python
-                | Lang::C
-                | Lang::Cpp
-                | Lang::Bash
-        )
+        FileType::Code(lang) if resolves_imports(lang)
     );
-    if !importable {
+    if !resolvable {
         return ImportScan::No;
     }
     let Ok(meta) = std::fs::metadata(file) else {
@@ -553,8 +585,9 @@ fn importer_from(
     let barrel_file = is_reexporting_file(file);
     let mut reexports = barrel_file;
     let own_path = file.canonicalize().ok()?;
-    for import in extract_imports(&content, lang) {
-        let target = resolve_import(file, lang, &import)
+    for reference in references(&content, lang) {
+        let target = reference
+            .resolve(file, lang)
             .into_iter()
             .filter(|r| r.file_name().is_some_and(|n| names.contains(n)))
             .map(|r| r.canonicalize().unwrap_or(r))
@@ -562,10 +595,11 @@ fn importer_from(
         let Some(resolved) = target else {
             continue;
         };
+        let (start_line, end_line) = reference.lines();
         let statement = content
             .lines()
-            .skip(import.start_line as usize - 1)
-            .take((import.end_line - import.start_line) as usize + 1)
+            .skip(start_line as usize - 1)
+            .take((end_line - start_line) as usize + 1)
             .collect::<Vec<_>>()
             .join("\n");
         // A star statement takes every name without spelling one. Passing
@@ -577,7 +611,7 @@ fn importer_from(
         if !(keep(&statement) || passes_on || (star.is_some() && mentions_wanted)) {
             continue;
         }
-        lines.push(import.start_line);
+        lines.push(start_line);
         if through {
             via.get_or_insert(resolved);
         }
@@ -668,14 +702,6 @@ fn module_name(path: &Path) -> Option<&str> {
         path.file_stem()
     };
     name?.to_str()
-}
-
-/// A name a call can spell: letters, digits, `_` and `$`.
-fn is_identifier(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
 }
 
 // ---------------------------------------------------------------------------
@@ -859,7 +885,7 @@ mod tests {
             .used_by
             .into_iter()
             .map(|d| {
-                let rel = |p: &Path| p.strip_prefix(root).unwrap().display().to_string();
+                let rel = |p: &Path| crate::test_paths::relative(p, root);
                 (
                     rel(&d.path),
                     d.symbols.into_iter().map(|(_, s, _)| s).collect(),
@@ -889,6 +915,54 @@ mod tests {
         assert_eq!(
             found,
             [("use.ts".to_string(), vec!["parsePlan".to_string()], None)]
+        );
+    }
+
+    /// A name with a non-ASCII letter is found both ways: the file that
+    /// calls it is a dependent, and the file it comes from is a local use
+    /// that names it (#375). An export clause names it too.
+    #[test]
+    fn a_name_with_a_non_ascii_letter_is_a_dependency_both_ways() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(&root, "lib.py", "def größe():\n    return 1\n");
+        write(
+            &root,
+            "main.py",
+            "from lib import größe\n\n\ndef main():\n    return größe()\n",
+        );
+        assert_eq!(
+            dependents_of(&root, "lib.py"),
+            [("main.py".to_string(), vec!["größe".to_string()], None)]
+        );
+        let bloom = crate::index::bloom::BloomFilterCache::new();
+        let result =
+            analyze_deps(&root.join("main.py"), &root, &bloom, WalkConfig::default()).unwrap();
+        let local: Vec<(&Path, &[String])> = result
+            .uses_local
+            .iter()
+            .map(|d| (d.path.as_path(), d.symbols.as_slice()))
+            .collect();
+        assert_eq!(
+            local,
+            [(root.join("lib.py").as_path(), &["größe".to_string()][..])]
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(
+            &root,
+            "plan.ts",
+            "function readPlan() { return 1; }\nexport { readPlan as größe };\n",
+        );
+        write(
+            &root,
+            "use.ts",
+            "import { größe } from \"./plan\";\ngröße();\n",
+        );
+        assert_eq!(
+            dependents_of(&root, "plan.ts"),
+            [("use.ts".to_string(), vec!["größe".to_string()], None)]
         );
     }
 
@@ -1318,5 +1392,218 @@ mod tests {
         assert_eq!(result.uses_local.len(), 12, "{:?}", result.uses_local);
         assert_eq!(result.used_by.len(), 60);
         assert!(result.used_by[0].path.ends_with("user00.ts"));
+    }
+
+    /// A crate root reaches its modules by `mod` and paths, which is an
+    /// import of each module's file (#378). Matching `use` alone, `main.rs`
+    /// used nothing and was a dependent of `foo.rs` by name only. A `mod`
+    /// whose file is missing is no external crate.
+    #[test]
+    fn rust_mod_declarations_are_local_dependencies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(
+            &root,
+            "src/main.rs",
+            "mod foo;\nmod bar;\nmod gone;\n\nfn main() {\n    foo::run_engine();\n}\n",
+        );
+        write(&root, "src/foo.rs", "pub fn run_engine() {}\n");
+        write(&root, "src/bar.rs", "pub fn build() {}\n");
+        let bloom = crate::index::bloom::BloomFilterCache::new();
+        let main = analyze_deps(
+            &root.join("src/main.rs"),
+            &root,
+            &bloom,
+            WalkConfig::default(),
+        )
+        .unwrap();
+        let local: Vec<(&Path, &[String])> = main
+            .uses_local
+            .iter()
+            .map(|d| (d.path.as_path(), d.symbols.as_slice()))
+            .collect();
+        assert_eq!(
+            local,
+            [
+                (root.join("src/bar.rs").as_path(), &[][..]),
+                (
+                    root.join("src/foo.rs").as_path(),
+                    &["run_engine".to_string()][..]
+                ),
+            ]
+        );
+        assert_eq!(main.uses_external, Vec::<String>::new());
+
+        let foo = analyze_deps(
+            &root.join("src/foo.rs"),
+            &root,
+            &bloom,
+            WalkConfig::default(),
+        )
+        .unwrap();
+        let used_by: Vec<(&Path, &[u32])> = foo
+            .used_by
+            .iter()
+            .map(|d| (d.path.as_path(), d.import_lines.as_slice()))
+            .collect();
+        assert_eq!(used_by, [(root.join("src/main.rs").as_path(), &[1][..])]);
+    }
+
+    /// Each dependent of `target` under a tree of `files`, with whether it is
+    /// in the target's package, and whether an import can name the target.
+    fn packages_of(files: &[(&str, &str)], target: &str) -> (Vec<(String, bool)>, bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for (rel, content) in files {
+            write(&root, rel, content);
+        }
+        let bloom = crate::index::bloom::BloomFilterCache::new();
+        let result =
+            analyze_deps(&root.join(target), &root, &bloom, WalkConfig::default()).unwrap();
+        let mut dependents: Vec<(String, bool)> = result
+            .used_by
+            .iter()
+            .map(|d| (crate::test_paths::relative(&d.path, &root), d.same_package))
+            .collect();
+        dependents.sort();
+        (dependents, result.importable)
+    }
+
+    fn pairs(expected: &[(&str, bool)]) -> Vec<(String, bool)> {
+        expected.iter().map(|&(p, s)| (p.to_string(), s)).collect()
+    }
+
+    /// #379: a Go file calls the functions of its own package with no
+    /// import, so every one was a dependent by name only. A package is one
+    /// directory: `other/` declaring `package pkg` is another package, and so
+    /// is the external test package `pkg_test` beside the target.
+    #[test]
+    fn go_files_of_the_target_package_are_in_it() {
+        let (found, importable) = packages_of(
+            &[
+                (
+                    "pkg/target.go",
+                    "package pkg\n\nfunc Helper() int { return 1 }\n",
+                ),
+                (
+                    "pkg/same.go",
+                    "package pkg\n\nfunc useIt() int { return Helper() }\n",
+                ),
+                (
+                    "pkg/ext_test.go",
+                    "package pkg_test\n\nfunc TestIt() { Helper() }\n",
+                ),
+                (
+                    "other/far.go",
+                    "package pkg\n\nfunc far() int { return Helper() }\n",
+                ),
+            ],
+            "pkg/target.go",
+        );
+        assert_eq!(
+            found,
+            pairs(&[
+                ("other/far.go", false),
+                ("pkg/ext_test.go", false),
+                ("pkg/same.go", true),
+            ])
+        );
+        assert!(!importable);
+    }
+
+    /// Java, Kotlin and Scala files in one package reach each other without
+    /// an import, in any directory and across the three languages.
+    #[test]
+    fn java_files_that_declare_the_target_package_are_in_it() {
+        let (found, importable) = packages_of(
+            &[
+                (
+                    "src/com/ex/Target.java",
+                    "package com.ex;\n\npublic class Target {\n    public static int helperCall() { return 1; }\n}\n",
+                ),
+                (
+                    "test/com/ex/Same.java",
+                    "@Deprecated\npackage com . ex;\n\nclass Same {\n    int run() { return Target.helperCall(); }\n}\n",
+                ),
+                (
+                    "src/com/ex/Use.kt",
+                    "package com.ex\n\nfun use(): Int = Target.helperCall()\n",
+                ),
+                (
+                    "src/com/other/Far.java",
+                    "package com.other;\n\nclass Far {\n    int run() { return Target.helperCall(); }\n}\n",
+                ),
+            ],
+            "src/com/ex/Target.java",
+        );
+        assert_eq!(
+            found,
+            pairs(&[
+                ("src/com/ex/Use.kt", true),
+                ("src/com/other/Far.java", false),
+                ("test/com/ex/Same.java", true),
+            ])
+        );
+        assert!(!importable);
+    }
+
+    #[test]
+    fn kotlin_files_that_declare_the_target_package_are_in_it() {
+        let (found, _) = packages_of(
+            &[
+                (
+                    "a/Target.kt",
+                    "package com.ex\n\nfun helperCall(): Int = 1\n",
+                ),
+                (
+                    "b/Same.kt",
+                    "package com.ex\n\nfun same(): Int = helperCall()\n",
+                ),
+                (
+                    "c/Far.kt",
+                    "package com.other\n\nfun far(): Int = helperCall()\n",
+                ),
+            ],
+            "a/Target.kt",
+        );
+        assert_eq!(found, pairs(&[("b/Same.kt", true), ("c/Far.kt", false)]));
+    }
+
+    /// Scala's package clauses chain: `package com` then `package ex` is
+    /// the package `com.ex`.
+    #[test]
+    fn scala_files_that_declare_the_target_package_are_in_it() {
+        let (found, _) = packages_of(
+            &[
+                (
+                    "Target.scala",
+                    "package com.ex\n\nobject Target {\n  def helperCall(): Int = 1\n}\n",
+                ),
+                (
+                    "Same.scala",
+                    "package com\npackage ex\n\nobject Same {\n  def run(): Int = Target.helperCall()\n}\n",
+                ),
+                (
+                    "Far.scala",
+                    "package com.other\n\nobject Far {\n  def run(): Int = Target.helperCall()\n}\n",
+                ),
+            ],
+            "Target.scala",
+        );
+        assert_eq!(found, pairs(&[("Far.scala", false), ("Same.scala", true)]));
+    }
+
+    /// An include names a header, so a C source file is one no import can
+    /// name, and its dependents can be told apart only through its header.
+    #[test]
+    fn only_a_target_an_import_can_name_is_importable() {
+        let importable =
+            |file: &str| packages_of(&[(file, "int helper_call(void) { return 1; }\n")], file).1;
+        assert!(importable("lib.h"));
+        assert!(importable("lib.rs"));
+        assert!(importable("lib.py"));
+        assert!(!importable("lib.c"));
+        assert!(!importable("lib.cpp"));
+        assert!(!importable("lib.rb"));
     }
 }

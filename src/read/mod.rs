@@ -15,6 +15,7 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use tilth_core::lang::detect_file_type_with_content;
 use tilth_core::lang::detection;
+use tilth_core::shown;
 use tilth_core::source::{read_chunks, strip_bom, strip_bom_bytes, OpenFile, STREAM_CHUNK};
 
 use crate::cache::OutlineCache;
@@ -256,7 +257,7 @@ pub(crate) fn read_markdown_outline_page(
 ) -> Result<String, TilthError> {
     if !matches!(detect_file_type(path), FileType::Markdown) {
         return Err(TilthError::InvalidQuery {
-            query: path.display().to_string(),
+            query: tilth_core::shown::path(&path).to_string(),
             reason: "offset and limit require a directory or a Markdown file outline".into(),
         });
     }
@@ -266,7 +267,7 @@ pub(crate) fn read_markdown_outline_page(
     })?;
     if crate::lang::detection::is_binary(&buf) {
         return Err(TilthError::InvalidQuery {
-            query: path.display().to_string(),
+            query: tilth_core::shown::path(&path).to_string(),
             reason: "binary files do not support outline pagination".into(),
         });
     }
@@ -743,7 +744,7 @@ pub(crate) fn list_directory(
     let _ = writeln!(
         output,
         "# {} ({} items; {directories} subdirectories, {files} files)\n",
-        path.display(),
+        tilth_core::shown::path(&path),
         items.len()
     );
     let _ = writeln!(output, "{}", page.summary(items.len(), "items"));
@@ -751,7 +752,7 @@ pub(crate) fn list_directory(
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
     let mut remaining = 100_000usize;
     for entry in &items[start..end] {
-        let name = entry.file_name().to_string_lossy();
+        let name = shown::path(Path::new(entry.file_name()));
         match entry.file_type() {
             Some(t) if t.is_dir() => {
                 let _ = writeln!(output, "  {name}/");
@@ -805,7 +806,7 @@ fn append_readme_preview(output: &mut String, entries: &[ignore::DirEntry]) {
     {
         return;
     }
-    let _ = writeln!(output, "README: {}", entry.path().display());
+    let _ = writeln!(output, "README: {}", tilth_core::shown::path(&entry.path()));
     for line in String::from_utf8_lossy(&bytes).lines().take(8) {
         let _ = writeln!(output, "    {line}");
     }
@@ -896,7 +897,8 @@ pub fn suggest_similar_file(scope: &Path, query: &str) -> Option<String> {
     suggest_similar(&resolved)
 }
 
-/// Suggest a similar file name from the parent directory (edit distance).
+/// Suggest a similar file name from the parent directory (edit distance),
+/// as [`shown::path`] prints it.
 fn suggest_similar(path: &Path) -> Option<String> {
     let parent = path.parent()?;
     let name = path.file_name()?.to_str()?;
@@ -915,7 +917,7 @@ fn suggest_similar(path: &Path) -> Option<String> {
             }
         }
     }
-    best.map(|(_, name)| name)
+    best.map(|(_, name)| shown::path(&name).to_string())
 }
 
 /// Levenshtein distance over Unicode scalar values.
@@ -2047,7 +2049,7 @@ pub(crate) fn related_hint<'a>(related: impl ExactSizeIterator<Item = &'a Path>)
     }
     format!(
         "\n\n> Related: {}",
-        format::capped_list(related.map(Path::display), RELATED_HINT_LIMIT)
+        format::capped_list(related.map(shown::path), RELATED_HINT_LIMIT)
     )
 }
 

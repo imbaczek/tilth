@@ -655,7 +655,7 @@ fn hot_files(root: &Path, walk: &WalkResult, primary_lang: Option<Lang>) -> Opti
         .filter(|(_, count)| *count >= 2)
         .map(|(path, count)| {
             let rel = path.strip_prefix(root).unwrap_or(path);
-            let rel_str = rel.display().to_string();
+            let rel_str = tilth_core::shown::path(&rel).to_string();
 
             // Derive the module name from the file path
             // src/types.rs → "types", src/lang/mod.rs → "lang", src/error.rs → "error"

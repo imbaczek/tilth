@@ -101,12 +101,21 @@ pub(super) fn read(args: &Value, session: &Session, edit: bool) -> Result<String
         );
         match result {
             Ok(body) => {
-                let _ = writeln!(summary, "- {}: {}", path.display(), sections.join(", "));
+                let _ = writeln!(
+                    summary,
+                    "- {}: {}",
+                    tilth_core::shown::path(&path),
+                    sections.join(", ")
+                );
                 bodies.push(body);
             }
             Err(error) => {
                 crate::read::source::mark_incomplete();
-                let _ = writeln!(summary, "- {}: error: {error}", path.display());
+                let _ = writeln!(
+                    summary,
+                    "- {}: error: {error}",
+                    tilth_core::shown::path(&path)
+                );
             }
         }
     }

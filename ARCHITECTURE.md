@@ -54,10 +54,14 @@ crates/tilth-core/src/
 │                    read_source: reads a file's text for parsing or
 │                    search without its byte-order mark; MAX_FILE_SIZE,
 │                    the one size limit every parse and search walk shares
+├── shown.rs         shown::path, the one way a path becomes text: quotes
+│                    and escapes a name holding a control character, so
+│                    it cannot end its line and forge a result line.
+│                    The binary's renderers and TilthError share it
 │
 ├── search/          Cross-file queries
 │   ├── walk.rs          Walker and ignore policy (WalkConfig, SKIP_DIRS,
-│   │                    .tilthignore, gitignore switch, glob overrides)
+│   │                    .tilthignore, gitignore switch, glob filter)
 │   ├── callers.rs       find_callers_batch: call sites of N symbols in one walk
 │   ├── callees.rs       Resolve function calls inside a definition
 │   ├── callee_query.rs  Per-language tree-sitter call-expression queries,
@@ -103,7 +107,7 @@ src/
 ├── budget.rs        Token cap (truncate output to a token budget)
 ├── session.rs       Per-MCP-process counters: reads, searches, top
 │                    queries, hot dirs, expanded-set dedup
-├── overview.rs      Project fingerprint emitted at MCP `initialize`
+├── overview.rs      Project fingerprint that opens an MCP session
 ├── map.rs           tilth --map: structural tree of the codebase
 ├── install.rs       Writes MCP server entries into ~20 host configs
 ├── edit.rs          Hash-anchored line edits + EditResult diff preview
@@ -201,8 +205,8 @@ free-form path:
 - `tilth install <host>` — delegates to `install::run`.
 - `tilth diff [<source>]` — bypasses `lib.rs` entirely and goes
   through `diff::resolve_source` + `diff::diff`.
-- `tilth overview` — prints the project fingerprint that the MCP
-  `initialize` response would inject.
+- `tilth overview` — prints the project fingerprint that opens an MCP
+  session.
 
 The default (no-subcommand) mode dispatches into `lib::run` (or
 `run_full`, `run_expanded`, `run_callers`, `run_deps`,
@@ -256,9 +260,13 @@ methods worth describing in detail:
   as a pre-flight gate naming the exact Bash commands and host tools to
   avoid, with concrete `<bad>→<good>` rewrites. When
   `Config::overview` is on (no `TILTH_NO_OVERVIEW`, no `--no-overview`),
-  `overview::fingerprint(root)` is prepended, for the server's root at
-  that moment — a project summary built in <250ms (a stderr warning fires
-  if it overruns).
+  `overview::fingerprint(root, walk, deadline)` is prepended — a project
+  summary that stops at a 250 ms deadline and leaves out what it had not
+  finished. It describes the root the tools answer from, so it is prepended
+  only when that root is known at `initialize`: with `--scope`, or for a
+  client without roots. A client with roots gets it at the start of the
+  first tool result after its roots answer instead, so the instructions,
+  which open every prompt the host sends, stay the same all session.
 - `tools/list` — returns the tool schemas. `tools/call` is the workhorse
   and goes through `handle_tool_call`.
 
@@ -277,7 +285,10 @@ goes back immediately with an `isError: true` payload; the worker thread
 is **abandoned** (not joined, not killed) — this is the safest option in
 Rust since cancelling a thread mid-tree-sitter-parse is unsound. A
 process-wide `ABANDONED_THREADS` counter logs to stderr once
-accumulation hits 3.
+accumulation hits 3. `tilth_write` is the exception: a write that has
+landed must be reported, so it runs to the end and only its blast-radius
+walk is bounded by the time limit (see the per-request thread model
+below).
 
 Edit mode (`--edit`) appends an `EDIT_MODE_EXTRA` instruction block
 describing `tilth_write` and unlocks the `tilth_write` dispatch arm.
@@ -431,7 +442,7 @@ is one query per grammar and query text, a fixed set.
 `walker(walk)` builds an `ignore::WalkParallel` with tilth's opinionated
 defaults from a `Walk`: the scope, an optional glob, and the run's
 `WalkConfig`. `base_walk_builder(scope, config)` builds the same walker,
-without the glob, for the sequential map and list walks. `walk_builder(walk)`
+without the glob, for the sequential map, list and overview walks. `walk_builder(walk)`
 is the glob-narrowed builder `walker` runs; a search's basename "File
 overview" fallback walks it in order, six levels deep. `clippy.toml` forbids
 `ignore::WalkBuilder::new` and `ignore::Walk::new` outside `walk.rs`, so
@@ -455,8 +466,13 @@ every walk visits files by the same policy:
   default `available_parallelism / 2` clamped to `[2, 6]`. `0` lets the
   walker choose. The rayon pool gets the same count.
 
-The glob filter, when present, is applied via `OverrideBuilder` —
-gitignore-style with whitelist, negation (`!`), and brace expansion.
+The glob filter, when present, is parsed by `OverrideBuilder` —
+gitignore-style with whitelist, negation (`!`), and brace expansion —
+and applied as an entry filter on either gitignore setting. It only
+narrows the walk: it never brings back a file or directory that an
+ignore file or `SKIP_DIRS` hides. Handing it to the builder's
+`overrides` would, because an override whitelist outranks every
+ignore file (#381).
 
 ### Symbol search (`symbol.rs`)
 
@@ -508,9 +524,12 @@ The biggest production-only file in the subsystem. Three layers stacked:
      any owner, and never a definition with none. A top-level definition also matches when the qualifier
      names its module (`scope::names_module`: the file's stem, its
      directory, or a Go package clause), as in `gin.New`. Its usages are
-     the qualified text itself. When nothing matches, the definitions
-     other owners hold come back in `other_owners`; grok lists them, and
-     search notes them when one of them has an owner.
+     the qualified text itself, so a call through a receiver (`e.run()`)
+     is not one; `usages_by_qualified_text` puts a line under the
+     header's usage count that says so and points at callers. When
+     nothing matches, the definitions other owners hold come back in
+     `other_owners`; grok lists them, and search notes them when one of
+     them has an owner.
    - `find_defs_heuristic_buf` is a regex-free fallback for languages
      without grammars (Dockerfile, Make).
    - `find_defs_markdown_buf` handles ATX headings as
@@ -642,10 +661,28 @@ machinery:
   imports resolve where Python 3 looks: the importer's directories that
   are not packages, up to the project root, and their `src/`; without a
   root, only the nearest. `from pkg import mod` resolves to the
-  submodule `pkg/mod.py` when there is one. `format_deps` (binary)
-  does the human output: it lists the first 15 dependents, or all of
-  them with `--full`, and says how many it left out, under a budget
-  too, and how many were found by a call alone. The external-dep stdlib
+  submodule `pkg/mod.py` when there is one. Rust imports resolve by the
+  module tree: a bodiless `mod foo;` imports `foo.rs` or `foo/mod.rs`
+  (or its `#[path]` file), beside a crate root or `mod.rs` and under
+  `x/` for any other `x.rs`, and `self::` and `super::` start from the
+  same directories. Go, Java, Kotlin and Scala imports do not resolve
+  to files, but a file in the target's package reaches its names
+  without one: `same_package` marks a Go file of the target's
+  directory with the same `package` clause, and a Java, Kotlin or
+  Scala file that declares the same package, each read from the syntax
+  tree. `importable` says whether an import tilth resolves can name the
+  target at all: never in those languages, nor for a C or C++ source
+  file, since an include names a header. `format_deps` (binary)
+  does the human output: each "Used by" section lists the dependents
+  an import or the package confirms first, then those found by a call
+  alone, and each dependent's first row says which (`imports it`,
+  `same package`, `by name`). It lists the first 15 of the first kind
+  and 5 of the second, or all of them with `--full` (`full` on
+  `tilth_deps`), and says how many of each it left out, under a budget
+  too. Where the target is not `importable`, it lists every dependent
+  found by name, since nothing tells them from real ones.
+  The header counts the dependents found by a call alone, and the note
+  that explains them stays with it under any budget. The external-dep stdlib
   heuristic (`is_stdlib`) is per-language; module-path validation
   (`is_valid_module_path`) avoids treating relative paths as packages.
 - **Blast** (`blast.rs`) — symbol-level blast radius, printed after
@@ -899,7 +936,12 @@ constant time. Used by `callers.rs` and `callees.rs` to skip files
 that can't possibly contain a referenced identifier, before the
 expensive tree-sitter parse. Identifier extraction is a byte-level
 state machine — fast enough to run on every cache miss without needing
-a tree-sitter pass.
+a tree-sitter pass. It reads names by each language's `NameRule` in the
+spec table, the rule its grammar reads them by (Ruby's `save!`, Python's
+`größe`), so it never drops a name a parse would find. It skips
+strings and comments, but reads the code in a string's holes (a
+JavaScript template's `${…}`, Ruby's `#{…}`, a Python f-string's `{…}`)
+as code, by the language's `Interpolation` in the spec table.
 
 This is actively used in the relational-query paths (it's why
 `tilth_search kind:callers` doesn't take O(N files) tree-sitter parses
@@ -1020,11 +1062,15 @@ compact `-`/`+` rendering of every edit site, `context` is the
 hashlined window around each rewrite. The formatter (`format_diffs`,
 also in `edit.rs`) produces the diff string itself.
 
-The callee-callers warning lives one layer up. `mcp::tool_edit`, on a
-successful `Applied` result, calls `search::blast::blast_radius` with
-the same `Edit` list and appends its output. It searches the file's
-package, or, for a file outside any package, the call's write boundary
-(its `scope`, else its `root`, else the server's root). The check is
+The callee-callers warning lives one layer up. `apply_batch` applies
+every file's edits first, takes a `search::blast::blast_query` for each
+successful `Applied` result with the same `Edit` list, then walks them
+all with `blast_within` and appends each output to its file's section.
+It searches the file's package, or, for a file outside any package, the
+call's write boundary (its `scope`, else its `root`, else the server's
+root). Only that walk is bounded by the call's time limit; a walk that
+runs out of time is left behind, and the section says the callers were
+not checked. The check is
 unconditional in MCP (every successful edit gets the warning); the
 `diff: true` argument controls whether the per-edit `-`/`+` block is
 shown alongside the hashlined context, *not* whether the blast
@@ -1046,7 +1092,9 @@ arrives. Each tool call runs on its own copy of `Services`, so a call in
 flight keeps the root it started with and the next call sees the new
 one; nothing is shared that could change under it. This is what makes
 tilth work correctly with hosts that launch it from a non-project
-directory.
+directory. A call sent before the answer runs against the launch
+directory, which its header names, and gets no overview; the first call
+after the answer gets the overview of the root it settled on.
 
 **Per-request thread model.** Every `tools/call` is run on a fresh
 `std::thread::spawn`-ed worker. The main loop waits with
@@ -1056,6 +1104,20 @@ a stderr warning at 3 abandoned threads. The reason this design is
 necessary: aborting a thread mid-tree-sitter-parse is unsafe, so
 "forget about it" is the only correct option short of a full async
 rewrite.
+
+A write cannot be forgotten that way: the abandoned worker would still
+land it after the caller was told it timed out, and a retry would write
+twice. So `tilth_write` runs on the main loop to the end, and its time
+limit (`timeout::TimeLimit`) bounds only the blast-radius walk, which
+runs on an abandonable worker with whatever time is left. What bounds
+the write itself is its input: at most 20 files, each read, verified,
+rewritten and parsed, with no walk of the tree.
+
+A call that panics is caught, on its worker or around the write on the
+main loop, and gets the error result "tool panicked during execution";
+the server goes on. That needs panics to unwind, so the release profile
+keeps Rust's default, and `tests/mcp_panic.rs` checks both paths and the
+start-up overview in that profile.
 
 **Tool definitions.** `tool_definitions(edit_mode)` returns the schemas
 emitted at `tools/list`. These are the canonical source for argument
@@ -1071,9 +1133,9 @@ strategic guidance every host gets at `initialize`. It lives in
 agents kept reaching for those despite earlier "DO NOT use
 Grep/Read/Glob" rules. Edit mode appends an `EDIT_MODE_EXTRA` block
 from `prompts/mcp-edit.md` with the `tilth_write` instructions.
-`overview::fingerprint(root)` is prepended unless `Config::overview` is
-off — a brief summary of language counts, manifests, hot files,
-and git context.
+`overview::fingerprint(root, walk, deadline)` is prepended unless `Config::overview` is
+off, or the root waits on the client's roots — a brief summary of
+language counts, manifests, hot files, and git context.
 
 `AGENTS.md` at the repo root is the user-facing copy of these
 instructions for hosts that read prompts from disk rather than via
@@ -1123,15 +1185,22 @@ A handful of small files cut across every subsystem.
 Three modules sit outside the search/read flow but are still
 user-facing.
 
-- **`overview.rs`** — `fingerprint(root)` walks files (depth 2),
-  detects primary language, parses the project manifest (`Cargo.toml`,
+- **`overview.rs`** — `fingerprint(root, walk, deadline)` counts source files
+  with the shared walker, up to 10,000 walk entries (a count cut short
+  reads "N+ source files"), and takes the primary language from that
+  count. A second walk of the top two directory levels feeds the
+  `dirs`, `hot` and `tests` lines. It parses the project manifest (`Cargo.toml`,
   `package.json`, `go.mod`, `pyproject.toml`), reads `git` context
-  (branch and uncommitted file count from one `git status`, with one
-  200 ms deadline for the whole line, which is left out when git does
-  not answer by then), and emits a few
-  hot-file lines. Wrapped in `catch_unwind` and a 250ms wall-clock
-  budget; warn-on-overrun via stderr. Output is the project summary
-  that the MCP `initialize` response prepends to `SERVER_INSTRUCTIONS`.
+  (branch and uncommitted file count from one `git status`), and emits a
+  few hot-file lines. Every part takes one deadline, 250 ms
+  (`overview::LIMIT`) from the call, and checks it between its steps: a
+  count cut short reads as a lower bound, and any other part not done in
+  time is left out, so a deadline already past gives an empty overview.
+  A step that blocks (a slow read or stat) can still run past it. When
+  the overview stops at its deadline, stderr says so and how far past it
+  ended. Wrapped in `catch_unwind`. Output is the project
+  summary that the MCP server prepends to `SERVER_INSTRUCTIONS`, or to
+  the first tool result after a client's roots answer.
 - **`map.rs`** — `tilth --map` generates a structural codebase tree:
   per-directory token estimates, top-level symbols per file, depth
   control. CLI-only — the MCP boundary doesn't expose it (no schema

@@ -271,6 +271,7 @@ fn search_with_thresholds(
         total_found: total,
         definitions: def_count,
         usages: usage_count,
+        usages_by_qualified_text: split_qualified(query).0.is_some(),
         facet_totals: totals,
         scope_counts: Vec::new(),
         count_estimate: symbol_count_estimate(total, defs_skipped, usages_skipped),

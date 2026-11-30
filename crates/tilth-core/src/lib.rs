@@ -24,7 +24,11 @@ pub mod lang;
 #[doc(hidden)]
 pub mod search;
 #[doc(hidden)]
+pub mod shown;
+#[doc(hidden)]
 pub mod source;
+#[cfg(test)]
+mod test_paths;
 #[cfg(any(test, feature = "test-fixtures"))]
 #[doc(hidden)]
 pub mod test_readers;
@@ -35,7 +39,8 @@ pub mod types;
 
 pub use error::TilthError;
 pub use imports::{
-    extract_imports, is_external, is_import_line, resolve_related_files_with_content, Import,
+    extract_imports, is_external, is_import_line, resolve_related_files_with_content,
+    rust_mod_declarations, Import, ModDecl,
 };
 pub use index::bloom::BloomFilterCache;
 pub use lang::outline::{extract_import_source, get_outline_entries};

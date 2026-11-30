@@ -1,6 +1,7 @@
 //! Independently paged Grok relationships; no body expansion or dedup side effects.
-use super::{display_rel, grok_collect, kind_label, GrokCaps, GrokResult};
+use super::{grok_collect, kind_label, GrokCaps, GrokResult};
 use crate::error::TilthError;
+use crate::format::rel as display_rel;
 use crate::index::bloom::BloomFilterCache;
 use crate::listing::Page;
 use crate::session::Session;
@@ -177,7 +178,7 @@ fn format_page(
     let _ = write!(
         header,
         "\n\n> Source: {}:{}-{}; use the file reader's section/source-line paging for the body.",
-        target.path.display(),
+        tilth_core::shown::path(&target.path),
         target.start_line,
         target.end_line
     );
@@ -412,7 +413,7 @@ mod tests {
         std::fs::write(&path, "pub fn needle() { local(); }\nfn local() {}\n").unwrap();
         for section in [Section::Siblings, Section::Callees] {
             let result = section_page(
-                &format!("{}:1", path.display()),
+                &format!("{}:1", path.to_string_lossy()),
                 &root.path().join("missing"),
                 &BloomFilterCache::new(),
                 &Session::new(),

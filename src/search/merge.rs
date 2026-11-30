@@ -112,6 +112,7 @@ where
 
     let display_scope = common_display_root(&scopes);
     let mut query = String::new();
+    let mut usages_by_qualified_text = false;
     let mut observations = Vec::new();
     let mut counted_identities = HashSet::new();
     let mut scope_errors = Vec::new();
@@ -169,6 +170,7 @@ where
                     uncollected_usages_cross +=
                         result.facet_totals.usages_cross - (result.matches.len() - collected_tests);
                 }
+                usages_by_qualified_text |= result.usages_by_qualified_text;
                 if query.is_empty() {
                     query = result.query;
                 }
@@ -289,6 +291,7 @@ where
         total_found,
         definitions,
         usages,
+        usages_by_qualified_text,
         facet_totals,
         scope_counts,
         count_estimate: if complete {
@@ -428,6 +431,7 @@ mod tests {
             total_found,
             definitions,
             usages: total_found - definitions,
+            usages_by_qualified_text: false,
             matches,
             facet_totals: FacetTotals {
                 definitions: f.definitions.len(),
@@ -1373,7 +1377,10 @@ mod tests {
         )
         .unwrap();
         assert!(out.contains("lib.rs"), "{out}");
-        assert!(!out.contains(&format!("{}:", physical.display())), "{out}");
+        assert!(
+            !out.contains(&format!("{}:", tilth_core::shown::path(&physical))),
+            "{out}"
+        );
     }
 
     #[cfg(unix)]
@@ -1431,8 +1438,14 @@ mod tests {
             &crate::cache::OutlineCache::new(),
         )
         .unwrap();
-        assert!(out.contains(&format!("{} (1)", alias.display())), "{out}");
-        assert!(out.contains(&format!("{} (1)", other.display())), "{out}");
+        assert!(
+            out.contains(&format!("{} (1)", tilth_core::shown::path(&alias))),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("{} (1)", tilth_core::shown::path(&other))),
+            "{out}"
+        );
         assert!(!out.contains("(error)"), "{out}");
     }
 

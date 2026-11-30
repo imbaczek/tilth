@@ -75,7 +75,7 @@ pub(crate) fn run(
             let _ = write!(
                 header,
                 "\n> Scope error: {}: {}",
-                error.scope.display(),
+                tilth_core::shown::path(&error.scope),
                 error.error
             );
         }
@@ -105,9 +105,7 @@ pub(crate) fn run(
             let rows: Vec<_> = paths
                 .into_iter()
                 .map(|path| {
-                    path.strip_prefix(display_root)
-                        .unwrap_or(path)
-                        .display()
+                    tilth_core::shown::path(path.strip_prefix(display_root).unwrap_or(path))
                         .to_string()
                 })
                 .collect::<BTreeSet<_>>()
@@ -139,7 +137,7 @@ pub(crate) fn run(
                     } else {
                         m.text.trim().to_owned()
                     };
-                    format!("{}:{} {text}", path.display(), m.line)
+                    format!("{}:{} {text}", tilth_core::shown::path(&path), m.line)
                 })
                 .collect();
             if matches!(select, Some("definitions" | "signatures"))

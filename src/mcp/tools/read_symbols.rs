@@ -85,13 +85,13 @@ pub(super) fn read(
                 crate::read::source::mark_incomplete();
                 notices.push(format!(
                     "{}: parse errors; symbol results may be incomplete",
-                    path.display()
+                    tilth_core::shown::path(&path)
                 ));
             }
             declarations.extend(crate::lang::declarations::collect(&path, &parsed));
         } else {
             crate::read::source::mark_incomplete();
-            notices.push(format!("{}: cannot index symbols (missing/unreadable file, unsupported language, or file exceeds 1 MB)",path.display()));
+            notices.push(format!("{}: cannot index symbols (missing/unreadable file, unsupported language, or file exceeds 1 MB)",tilth_core::shown::path(&path)));
         }
     }
     let mut summary = String::from("# Symbol reads\n");
@@ -131,7 +131,7 @@ pub(super) fn read(
                 let _ = writeln!(
                     summary,
                     "- {symbol}: {}:{}-{}",
-                    d.path.display(),
+                    tilth_core::shown::path(&d.path),
                     d.entry.start_line,
                     d.entry.end_line
                 );
@@ -169,7 +169,7 @@ pub(super) fn read(
                 bodies.push(format!(
                     "## {} — {}:{}\n\n{body}",
                     d.qualified,
-                    d.path.display(),
+                    tilth_core::shown::path(&d.path),
                     d.entry.start_line
                 ));
             }
@@ -182,7 +182,7 @@ pub(super) fn read(
                         "  {}@{} — {}",
                         d.qualified,
                         d.entry.start_line,
-                        d.path.display()
+                        tilth_core::shown::path(&d.path)
                     );
                 }
             }
