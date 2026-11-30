@@ -126,6 +126,7 @@ fn render(
             1,
         );
     }
+    out.push_str(&super::skipped_large_note(result));
     out.push_str("\n\n");
     let summary = page.summary(result.total_found, "matches");
     if matches!(result.count_estimate, CountEstimate::Observed { .. }) {
@@ -166,7 +167,7 @@ fn render(
     if matches!(result.count_estimate, CountEstimate::Exact(_)) {
         page.append_navigation(&mut navigation, result.total_found, false);
     } else {
-        out.push_str("\n\n> Pagination is incomplete because some scopes failed; resolve scope errors before continuing.");
+        out.push_str("\n\n> Pagination is incomplete because some results could not be collected. Resolve scope errors or narrow the search before continuing.");
     }
     (out, navigation)
 }

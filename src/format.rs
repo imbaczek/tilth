@@ -96,8 +96,16 @@ pub fn search_header(
         ),
     };
     let header = format!("# Search: \"{query}\" in {} — {parts}", shown::path(scope));
-    // Only a header with a definition states a usage count.
-    if !by_qualified_text || defs == 0 {
+    with_qualified_usage_note(header, query, defs, by_qualified_text)
+}
+
+pub(crate) fn with_qualified_usage_note(
+    header: String,
+    query: &str,
+    definitions: usize,
+    by_qualified_text: bool,
+) -> String {
+    if !by_qualified_text || definitions == 0 {
         return header;
     }
     let name = tilth_core::search::scope::split_qualified(query).1;

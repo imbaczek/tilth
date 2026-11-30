@@ -927,9 +927,14 @@ fn search_header_for_scopes(result: &SearchResult, scopes: &[PathBuf]) -> String
             result.total_found
         ),
     };
-    format!(
-        "# Search: \"{}\" in scopes [{}] — {parts}",
-        result.query, scope_list
+    format::with_qualified_usage_note(
+        format!(
+            "# Search: \"{}\" in scopes [{}] — {parts}",
+            result.query, scope_list
+        ),
+        &result.query,
+        result.definitions,
+        result.usages_by_qualified_text,
     )
 }
 

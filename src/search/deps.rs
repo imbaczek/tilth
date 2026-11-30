@@ -38,6 +38,7 @@ pub struct DepsResult {
     pub exported_count: usize,
     /// Actual number of symbols searched (may be < `exported_count` if capped).
     pub searched_count: usize,
+    unsearched: Vec<String>,
 }
 
 /// A local file dependency with the symbols used from it.
@@ -100,6 +101,7 @@ pub(crate) fn format_deps_page(
             },
         ));
     }
+    let header = assemble(&[&header, &analysis_diagnostics(result, scope)]);
     let output = page.render(&header, &entries, "dependency records", mcp);
     if result.dependents_complete {
         output
@@ -154,6 +156,7 @@ pub fn analyze_deps_with_options(
             dependents_complete: complete,
             exported_count: core.exported_count,
             searched_count: core.exported_count - core.unsearched.len(),
+            unsearched: core.unsearched,
             target: core.target,
             skipped_large: core.skipped_large,
             importable: core.importable,
@@ -204,6 +207,7 @@ pub fn analyze_deps_with_options(
             dependents_complete: true,
             exported_count: 0,
             searched_count: 0,
+            unsearched: Vec::new(),
         });
     };
 
@@ -221,6 +225,7 @@ pub fn analyze_deps_with_options(
             dependents_complete: !oversized,
             exported_count: 0,
             searched_count: 0,
+            unsearched: Vec::new(),
             importable: true,
             skipped_large: if oversized {
                 vec![path.clone()]
@@ -263,13 +268,13 @@ pub fn analyze_deps_with_options(
     let exported_count = all_names.len();
 
     // Cap at MAX_EXPORTED_SYMBOLS, preferring longer (more specific) names
-    let searched_count = if !full && all_names.len() > MAX_EXPORTED_SYMBOLS {
+    let unsearched = if !full && all_names.len() > MAX_EXPORTED_SYMBOLS {
         all_names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        all_names.truncate(MAX_EXPORTED_SYMBOLS);
-        MAX_EXPORTED_SYMBOLS
+        all_names.split_off(MAX_EXPORTED_SYMBOLS)
     } else {
-        all_names.len()
+        Vec::new()
     };
+    let searched_count = all_names.len();
 
     // ── Phase 2: Forward dependencies ────────────────────────────────────────
 
@@ -443,6 +448,7 @@ pub fn analyze_deps_with_options(
         dependents_complete,
         exported_count,
         searched_count,
+        unsearched,
     })
 }
 
@@ -569,6 +575,28 @@ impl Link {
     }
 }
 
+fn analysis_diagnostics(result: &DepsResult, scope: &Path) -> String {
+    let mut notes = Vec::new();
+    if result.searched_count < result.exported_count {
+        let names = crate::format::capped_list(result.unsearched.iter(), 10);
+        notes.push(format!(
+            "> ({} of {} exported symbols searched) Not searched: {names}.",
+            result.searched_count, result.exported_count
+        ));
+    }
+    if !result.dependents_complete {
+        notes.push("> Reverse search was capped; dependent counts are lower bounds. Use full output to search all eligible symbols; files over the source size limit remain skipped.".to_string());
+    }
+    if let Some(note) = crate::search::skipped_files_note(
+        &result.skipped_large,
+        &format!("a name from {}", rel(&result.target, scope)),
+        scope,
+    ) {
+        notes.push(format!("> {note}"));
+    }
+    notes.join("\n\n")
+}
+
 /// Format a `DepsResult` as a compact, readable string.
 ///
 /// Budget truncation priority (when `budget` tokens is too tight):
@@ -581,10 +609,6 @@ pub fn format_deps(result: &DepsResult, scope: &Path, budget: Option<usize>) -> 
     format_deps_with_options(result, scope, budget, false)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "by design: keep the ordered analysis or rendering pipeline together so its state and output contract remain explicit"
-)]
 pub fn format_deps_with_options(
     result: &DepsResult,
     scope: &Path,
@@ -592,6 +616,7 @@ pub fn format_deps_with_options(
     full: bool,
 ) -> String {
     let dep_count = result.total_dependents;
+    let diagnostics = analysis_diagnostics(result, scope);
     let local_limit = if full {
         result.uses_local.len()
     } else {
@@ -640,25 +665,7 @@ pub fn format_deps_with_options(
     let used_by_section = format_used_by(&prod_deps, scope, "## Used by");
     let used_by_tests_section = format_used_by(&test_deps, scope, "## Used by (tests)");
 
-    let mut barrel_note = if result.searched_count < result.exported_count {
-        format!(
-            "\n\n> ({} of {} exported symbols searched)",
-            result.searched_count, result.exported_count
-        )
-    } else {
-        String::new()
-    };
-    if !result.dependents_complete {
-        barrel_note.push_str("\n\n> Reverse search was capped; dependent counts are lower bounds. Use full output to search all eligible symbols; files over the source size limit remain skipped.");
-    }
-    if let Some(note) = crate::search::skipped_files_note(
-        &result.skipped_large,
-        &format!("a name from `{rel_target}`"),
-        scope,
-    ) {
-        barrel_note.push_str("\n\n> ");
-        barrel_note.push_str(&note);
-    }
+    let mut barrel_note = String::new();
     let hidden_local = result.uses_local.len() - local_limit;
     if hidden_local > 0 {
         let _ = write!(
@@ -691,6 +698,8 @@ pub fn format_deps_with_options(
     }
 
     let full = parts.join("\n\n");
+    let diagnostic_cost = crate::types::estimate_tokens(diagnostics.len() as u64) as usize;
+    let budget = budget.map(|budget| budget.saturating_sub(diagnostic_cost));
     let full_tokens = crate::types::estimate_tokens(full.len() as u64) as usize;
 
     let output = match budget {
@@ -711,6 +720,7 @@ pub fn format_deps_with_options(
         }
     };
 
+    let output = assemble(&[&output, &diagnostics]);
     let token_est = crate::types::estimate_tokens(output.len() as u64);
     format!("{output}\n\n[~{token_est} tokens]")
 }
@@ -825,7 +835,11 @@ fn format_used_by(deps: &[&Dependent], scope: &Path, heading: &str) -> String {
         }
         let rel = rel(&dep.path, scope);
         if dep.symbols.is_empty() {
-            let _ = write!(out, "\n{rel} (imports file)");
+            if let Some(line) = dep.import_lines.first() {
+                let _ = write!(out, "\n{rel}:{line} (imports file)");
+            } else {
+                let _ = write!(out, "\n{rel} ({})", Link::of(dep).mark());
+            }
             continue;
         }
         // Group by (caller, line) for readability — keep the earliest line per caller
@@ -1273,5 +1287,37 @@ mod tests {
         // Go 1.21+ added `cmp` and `maps` to the standard library.
         assert!(is_stdlib("cmp", crate::types::Lang::Go));
         assert!(is_stdlib("maps", crate::types::Lang::Go));
+    }
+}
+
+#[cfg(test)]
+mod merge_diagnostics_tests {
+    use super::*;
+
+    #[test]
+    fn dependency_analysis_diagnostics_survive_tight_budgets_and_paging() {
+        let result = DepsResult {
+            skipped_large: vec![PathBuf::from("src/oversized.rs")],
+            importable: true,
+            target: PathBuf::from("src/target.rs"),
+            uses_local: Vec::new(),
+            uses_external: Vec::new(),
+            used_by: Vec::new(),
+            total_dependents: 0,
+            dependents_complete: false,
+            exported_count: 26,
+            searched_count: 25,
+            unsearched: vec!["omitted_name".to_owned()],
+        };
+        let scope = Path::new("src");
+        let page = crate::listing::Page::new(0, 1).unwrap();
+        for output in [
+            format_deps_with_options(&result, scope, Some(1), false),
+            format_deps_page(&result, scope, page, false),
+        ] {
+            assert!(output.contains("Not searched: omitted_name"), "{output}");
+            assert!(output.contains("not searched: oversized.rs"), "{output}");
+            assert!(output.contains("counts are lower bounds"), "{output}");
+        }
     }
 }

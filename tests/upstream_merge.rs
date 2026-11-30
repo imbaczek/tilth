@@ -232,3 +232,26 @@ fn grok_names_oversized_imports_that_may_define_callees() {
         assert!(!out.contains("unused.js"), "{out}");
     }
 }
+
+#[test]
+fn qualified_usage_note_survives_search_pagination_and_multiple_scopes() {
+    let root = tempfile::tempdir().unwrap();
+    let src = root.path().join("src");
+    let tests = root.path().join("tests");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::create_dir(&tests).unwrap();
+    std::fs::write(
+        src.join("engine.rs"),
+        "struct Engine;\nimpl Engine { fn run(&self) {} }\nfn drive(e: Engine) { e.run(); }\n",
+    )
+    .unwrap();
+    for args in [
+        &["Engine::run", "--scope", "src"][..],
+        &["Engine::run", "--scope", "src", "--limit", "1"],
+        &["Engine::run", "--scope", "src", "--scope", "tests"],
+    ] {
+        let output = run(root.path(), args);
+        assert!(output.contains("0 usages"), "{output}");
+        assert!(output.contains("Usages match the text"), "{output}");
+    }
+}
