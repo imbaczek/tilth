@@ -82,6 +82,22 @@ fn repeated_sections_preserve_order_and_reject_ambiguous_combinations() {
 }
 
 #[test]
+fn section_end_clamps_to_the_last_line() {
+    let root = tempfile::tempdir().unwrap();
+    for content in ["one\ntwo\n", "one\ntwo"] {
+        fs::write(root.path().join("notes.txt"), content).unwrap();
+        let clamped = text(&read(root.path(), &["notes.txt", "--section", "2-4"]));
+        assert!(clamped.contains("Showing 2-2 (end of file)"), "{clamped}");
+        assert!(clamped.contains("2  two"), "{clamped}");
+        let exact = text(&read(root.path(), &["notes.txt", "--section", "2-2"]));
+        assert!(!exact.contains("end of file"), "{exact}");
+        assert!(!read(root.path(), &["notes.txt", "--section", "3-4"])
+            .status
+            .success());
+    }
+}
+
+#[test]
 fn batches_report_file_errors_and_obey_shared_budget() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("one.txt"), "alpha\n".repeat(200)).unwrap();

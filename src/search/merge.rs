@@ -230,8 +230,8 @@ where
     }
     let mut ranked: Vec<_> = unique.into_values().collect();
     ranked.sort_by(|(a, sa), (b, sb)| {
-        definition_stratum(a)
-            .cmp(&definition_stratum(b))
+        symbol::stratum_for_display(a)
+            .cmp(&symbol::stratum_for_display(b))
             .then_with(|| sb.cmp(sa))
             .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.line.cmp(&b.line))
@@ -269,7 +269,7 @@ where
 
     let code_definitions = merged
         .iter()
-        .filter(|m| m.is_definition && m.def_weight > 30)
+        .filter(|m| symbol::stratum_for_display(m) == 0)
         .count();
     skipped_large.sort();
     skipped_large.dedup();
@@ -303,14 +303,6 @@ where
         file_ledger,
         alias_paths: HashMap::new(),
     })
-}
-
-fn definition_stratum(m: &Match) -> u8 {
-    if m.is_definition {
-        u8::from(m.def_weight < 60)
-    } else {
-        2
-    }
 }
 
 fn preferred_observed_path(candidate: &Path, current: &Path) -> bool {

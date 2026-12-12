@@ -1230,14 +1230,14 @@ fn format_single_match(
         );
     }
 
-    // Markdown-heading defs (`def_weight == 30`): the heading text alone is
+    // For a documentation heading, the heading text alone is
     // just the query, so the default preview slot would carry no information.
     // Inline the section body directly. Bypasses the --expand budget — this
     // is a fixed-cost preview, not the on-demand expand — and short-circuits
     // the rest of the function (no callees / siblings etc. apply to a
     // markdown section). On any read failure or empty body, fall through to
     // the existing outline / single-line preview branches.
-    if m.is_definition && m.def_weight == 30 {
+    if m.is_definition && matches!(tilth_core::detect_file_type(&m.path), FileType::Markdown) {
         if let Some((heading_line_1, section_end_1)) = m.def_range {
             if let Ok(content) = crate::read::source::text(&m.path) {
                 let lines: Vec<&str> = content.lines().collect();

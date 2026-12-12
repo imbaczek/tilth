@@ -658,10 +658,12 @@ fn collect_blocks(
     let buf = &mmap[..];
 
     let mut line_offsets: Vec<usize> = vec![0];
-    for pos in memchr::memchr_iter(b'\n', buf) {
-        line_offsets.push(pos + 1);
-    }
-    let total = line_offsets.len();
+    line_offsets.extend(
+        memchr::memchr_iter(b'\n', buf)
+            .map(|pos| pos + 1)
+            .filter(|&offset| offset < buf.len()),
+    );
+    let total = line_offsets.len() - usize::from(buf.is_empty());
 
     let mut blocks: Vec<Block> = Vec::with_capacity(ranges.len());
     let mut total_bytes: u64 = 0;
@@ -686,11 +688,7 @@ fn collect_blocks(
         let selected = String::from_utf8_lossy(&buf[start_byte..end_byte]);
         total_bytes += selected.len() as u64;
         total_lines += (e - s) as u32;
-        let formatted = if edit_mode {
-            format::hashlines(&selected, start as u32)
-        } else {
-            format::number_lines(&selected, start as u32)
-        };
+        let formatted = format_range_block(&selected, start, end, e, edit_mode);
         blocks.push(Block {
             start,
             end: e,
@@ -699,6 +697,25 @@ fn collect_blocks(
     }
 
     Ok((blocks, total_bytes, total_lines))
+}
+
+fn format_range_block(
+    text: &str,
+    start: usize,
+    requested_end: usize,
+    end: usize,
+    edit_mode: bool,
+) -> String {
+    let formatted = if edit_mode {
+        format::hashlines(text, start as u32)
+    } else {
+        format::number_lines(text, start as u32)
+    };
+    if requested_end > end {
+        format!("> Requested lines {start}-{requested_end}. Showing {start}-{end} (end of file).\n\n{formatted}")
+    } else {
+        formatted
+    }
 }
 
 /// Parse "45-89" into (45, 89). 1-indexed.
@@ -2248,7 +2265,7 @@ fn collect_blocks_streamed(
     let mut total_bytes: u64 = 0;
     let mut total_lines: u32 = 0;
     for ((range, resolved), selected) in ranges.iter().zip(resolved).zip(selected) {
-        let (start, end) = resolved?;
+        let (start, requested_end) = resolved?;
         if start > total {
             return Err(TilthError::InvalidQuery {
                 query: (*range).to_string(),
@@ -2259,15 +2276,11 @@ fn collect_blocks_streamed(
             });
         }
         // An end past the last line clamps to it.
-        let end = end.min(total);
+        let end = requested_end.min(total);
         let text = String::from_utf8_lossy(&selected);
         total_bytes += text.len() as u64;
         total_lines += (end - (start - 1)) as u32;
-        let formatted = if edit_mode {
-            format::hashlines(&text, start as u32)
-        } else {
-            format::number_lines(&text, start as u32)
-        };
+        let formatted = format_range_block(&text, start, requested_end, end, edit_mode);
         blocks.push(Block {
             start,
             end,

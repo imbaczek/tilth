@@ -171,7 +171,7 @@ fn apply_edits(path: &Path, edits: &[Edit]) -> Result<EditResult, TilthError> {
             let context_lines: String = lines[context_start..context_end].join("\n");
             let hashlined = format::hashlines(&context_lines, (context_start + 1) as u32);
             mismatches.push(format!(
-                "Hash mismatch at line {} (expected {:03x}, got {:03x}):\n{}",
+                "Hash mismatch at line {} (expected {:03x}, got {:03x}). Verify the intended span in the current text below, then retry with its current anchors:\n{}",
                 edit.start_line, edit.start_hash, start_actual_hash, hashlined
             ));
             continue;
@@ -187,7 +187,7 @@ fn apply_edits(path: &Path, edits: &[Edit]) -> Result<EditResult, TilthError> {
                 let context_lines: String = lines[context_start..context_end].join("\n");
                 let hashlined = format::hashlines(&context_lines, (context_start + 1) as u32);
                 mismatches.push(format!(
-                    "Hash mismatch at line {} (expected {:03x}, got {:03x}):\n{}",
+                    "Hash mismatch at line {} (expected {:03x}, got {:03x}). Verify the intended span in the current text below, then retry with its current anchors:\n{}",
                     edit.end_line, edit.end_hash, end_actual_hash, hashlined
                 ));
             }
@@ -618,9 +618,7 @@ fn render_applied(path: &Path, edits: &[Edit], show_diff: bool) -> Result<String
             }
             Ok(output)
         }
-        EditResult::HashMismatch(msg) => Err(format!(
-            "hash mismatch — file changed since last read:\n\n{msg}"
-        )),
+        EditResult::HashMismatch(msg) => Err(format!("hash mismatch or invalid anchor:\n\n{msg}")),
     }
 }
 

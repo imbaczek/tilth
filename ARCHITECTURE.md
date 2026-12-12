@@ -542,8 +542,8 @@ The biggest production-only file in the subsystem. Three layers stacked:
    matching, with word-boundary checks to avoid substring false hits.
    Each usage is annotated with its enclosing definition via
    `scope::walk_to_enclosing_definition`. The `stratum_for_display`
-   sort key in `symbol.rs` ensures real code defs (weight ≥60) outrank
-   doc-heading defs (weight 30) when the display cap is binding.
+   sort key in `symbol.rs` places code definitions ahead of documentation
+   headings before applying the display cap.
 
 Both markdown paths (`read/outline/markdown.rs` for outlines and
 `find_defs_markdown_buf` for search defs) share the same parser and

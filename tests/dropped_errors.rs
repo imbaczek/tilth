@@ -580,7 +580,7 @@ fn a_failed_relative_edit_gets_no_cross_worktree_warning() {
         "the absolute edit must apply, tool result: {text}"
     );
     assert!(
-        text.contains("hash mismatch"),
+        text.contains("hash mismatch") && text.contains("retry with its current anchors"),
         "the relative edit must fail on its anchor, tool result: {text}"
     );
     assert!(

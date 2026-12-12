@@ -107,9 +107,12 @@ fn select_observed_paths(matches: &mut [Match], observed_paths: &AliasPaths) {
 /// Display-side stratum: 0 = code def, 1 = doc-heading def, 2 = usage. Used
 /// as a stable sort key after `rank::sort` so the `MAX_MATCHES` cap can't drop
 /// real code defs in favor of markdown-heading defs of the same query.
-fn stratum_for_display(m: &Match) -> u8 {
+pub(super) fn stratum_for_display(m: &Match) -> u8 {
     if m.is_definition {
-        u8::from(m.def_weight < 60)
+        u8::from(matches!(
+            tilth_core::detect_file_type(&m.path),
+            FileType::Markdown
+        ))
     } else {
         2
     }
@@ -232,12 +235,8 @@ fn search_with_thresholds(
 
     rank::sort(&mut merged, query, scope, context);
 
-    // Stratify so the cap can't drop a real code definition in favor of a
-    // markdown-heading "definition" of the same query. Stable within each
-    // stratum, so the relevance ordering from rank::sort is preserved. Code
-    // defs (def_weight >= 60) come first, doc-heading defs (def_weight 30)
-    // second, usages last. Display-side only — pre-cap totals below and the
-    // underlying ranking semantics for `--json` callers are unchanged.
+    // Keep code definitions ahead of documentation headings before capping.
+    // The stable sort preserves relevance within each group.
     merged.sort_by_key(stratum_for_display);
 
     // Compute per-subfacet totals on the *pre-cap* set so the renderer can
@@ -259,7 +258,7 @@ fn search_with_thresholds(
     Ok(SearchResult {
         code_definitions: merged
             .iter()
-            .filter(|m| m.is_definition && m.def_weight > 30)
+            .filter(|m| stratum_for_display(m) == 0)
             .count(),
         skipped_large,
         skipped_for: split_qualified(query).1.to_owned(),
@@ -435,9 +434,8 @@ pub(super) fn find_definitions_metadata(
             //   analogue of a code definition. Quoted code blocks inside
             //   docs are NOT treated as definitions; they're usages, because
             //   the keyword heuristic would false-positive on every snippet
-            //   that quotes the real source. Heading defs carry a lower
-            //   `def_weight` (30) than code definitions (60-80) so the real
-            //   source still ranks first.
+            //   that quotes the real source. Headings have their own display
+            //   group below code definitions.
             // * Structured data / tabular / log / other: no fallback.
             //   Mentions are config values, data, or noise — not definitions.
             //   (A future patch could treat top-level config keys matching
@@ -1745,12 +1743,33 @@ Body to end.
     }
 
     #[test]
+    fn low_weight_code_definition_leads_matching_headings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("definitions.js"),
+            "export const fooBar = () => 1;\n",
+        )
+        .expect("write code");
+        std::fs::write(
+            dir.path().join("fooBar.md"),
+            "## fooBar option\n\nExplanation.\n\n".repeat(12),
+        )
+        .expect("write docs");
+
+        let result = search_complete("fooBar", dir.path(), None, None).expect("search");
+        assert_eq!(result.definitions, 13);
+        assert_eq!(result.code_definitions, 1);
+        assert!(result.matches[0].path.ends_with("definitions.js"));
+        assert!(result.matches[0].def_weight < 60);
+    }
+
+    #[test]
     fn stratify_for_display_keeps_code_defs_above_doc_defs() {
         // When the cap drops matches, real code defs must keep their slots
         // and doc-heading defs slide below them. Rank order within each
         // stratum is preserved by the stable sort.
-        let mk = |line: u32, weight: u16, is_definition: bool| Match {
-            path: PathBuf::from("test.rs"),
+        let mk = |path: &str, line: u32, weight: u16, is_definition: bool| Match {
+            path: PathBuf::from(path),
             line,
             text: String::new(),
             is_definition,
@@ -1765,11 +1784,11 @@ Body to end.
 
         // Pre-cap order (after rank::sort): doc def, code def, doc def, code def, usage.
         let mut matches = vec![
-            mk(1, 30, true), // doc def — high relevance
-            mk(2, 70, true), // code def
-            mk(3, 30, true), // doc def
-            mk(4, 70, true), // code def
-            mk(5, 0, false), // usage
+            mk("test.md", 1, 30, true),
+            mk("test.js", 2, 30, true),
+            mk("test.rst", 3, 30, true),
+            mk("test.rs", 4, 70, true),
+            mk("test.rs", 5, 0, false),
         ];
         matches.sort_by_key(stratum_for_display);
 
@@ -1780,11 +1799,8 @@ Body to end.
 
         // Truncate-to-2 should keep both code defs, drop both doc defs.
         matches.truncate(2);
-        assert!(
-            matches.iter().all(|m| m.def_weight >= 60),
-            "displayed slice after cap must be all code defs, got {:?}",
-            matches.iter().map(|m| m.def_weight).collect::<Vec<_>>()
-        );
+        assert_eq!(matches[0].path, Path::new("test.js"));
+        assert_eq!(matches[1].path, Path::new("test.rs"));
     }
 
     #[test]
