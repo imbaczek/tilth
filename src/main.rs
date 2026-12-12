@@ -1212,10 +1212,7 @@ fn emit_result(
     reason = "by design: the CLI writes responses through this one stdout sink"
 )]
 fn emit_output(output: &str, is_tty: bool) {
-    let line_count = output.lines().count();
-    let term_height = terminal_height();
-
-    if is_tty && line_count > term_height {
+    if is_tty && io::stdin().is_terminal() && output.lines().count() > terminal_height() {
         let pager = std::env::var("PAGER").unwrap_or_else(|_| "less".into());
         if let Ok(mut child) = process::Command::new(&pager)
             .arg("-R")
