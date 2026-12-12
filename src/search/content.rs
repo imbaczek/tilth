@@ -229,6 +229,7 @@ fn search_capped_with_visited(
                         def_range: None,
                         def_name: None,
                         def_weight: 0,
+                        is_markdown_heading: false,
                         impl_target: None,
                     });
                     Ok(true)

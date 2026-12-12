@@ -1237,7 +1237,7 @@ fn format_single_match(
     // the rest of the function (no callees / siblings etc. apply to a
     // markdown section). On any read failure or empty body, fall through to
     // the existing outline / single-line preview branches.
-    if m.is_definition && matches!(tilth_core::detect_file_type(&m.path), FileType::Markdown) {
+    if m.is_markdown_heading {
         if let Some((heading_line_1, section_end_1)) = m.def_range {
             if let Ok(content) = crate::read::source::text(&m.path) {
                 let lines: Vec<&str> = content.lines().collect();
@@ -3432,6 +3432,7 @@ mod tests {
             def_range: None,
             def_name: None,
             def_weight: 0,
+            is_markdown_heading: false,
             impl_target: None,
         };
         let cache = OutlineCache::new();
@@ -3477,6 +3478,7 @@ mod tests {
                 def_range: None,
                 def_name: None,
                 def_weight: 0,
+                is_markdown_heading: false,
                 impl_target: None,
             })
             .collect();
@@ -3526,6 +3528,7 @@ mod tests {
             def_range: Some((4, 6)),
             def_name: Some("exit_code".to_string()),
             def_weight: 100,
+            is_markdown_heading: false,
             impl_target: None,
         };
         let cache = OutlineCache::new();
@@ -3569,6 +3572,7 @@ mod tests {
             def_range: Some((1, 200)),
             def_name: None,
             def_weight: 0,
+            is_markdown_heading: false,
             impl_target: None,
         };
 
@@ -3723,9 +3727,7 @@ mod tests {
     }
 
     #[test]
-    fn format_single_match_inlines_markdown_section_body() {
-        use crate::types::Match;
-
+    fn format_single_match_inlines_markdown_section_after_path_rewrite() {
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("notes.md");
         std::fs::write(
@@ -3734,21 +3736,12 @@ mod tests {
         )
         .unwrap();
 
-        // Mimic the `Match` `find_defs_markdown_buf` would produce for a
-        // markdown-heading def: weight 30, def_range covers the section span.
-        let m = Match {
-            path: p,
-            line: 3, // `## Session 50`
-            text: "## Session 50".to_string(),
-            is_definition: true,
-            exact: true,
-            file_lines: 10,
-            mtime: SystemTime::now(),
-            def_range: Some((3, 7)), // heading line .. section_end (1-indexed inclusive)
-            def_name: Some("Session 50".to_string()),
-            def_weight: 30,
-            impl_target: None,
-        };
+        let mut result = symbol::search_complete("Session", tmp.path(), None, None).unwrap();
+        let mut m = result.matches.remove(0);
+        // Alias resolution can choose a display path with a different extension.
+        let displayed_path = tmp.path().join("notes.txt");
+        std::fs::rename(p, &displayed_path).unwrap();
+        m.path = displayed_path;
         let cache = OutlineCache::new();
         let bloom = crate::index::bloom::BloomFilterCache::new();
         let mut expand_remaining = 0usize;
@@ -3805,6 +3798,7 @@ mod tests {
             def_range: Some((1, 61)),
             def_name: Some("Big Section".to_string()),
             def_weight: 30,
+            is_markdown_heading: true,
             impl_target: None,
         };
         let cache = OutlineCache::new();
@@ -3877,6 +3871,7 @@ mod tests {
             def_range: Some((1, 61)),
             def_name: Some("Big Section".to_string()),
             def_weight: 30,
+            is_markdown_heading: true,
             impl_target: None,
         };
         let cache = OutlineCache::new();
@@ -3957,6 +3952,7 @@ mod tests {
             def_range: None,
             def_name: None,
             def_weight: 0,
+            is_markdown_heading: false,
             impl_target: None,
         };
         let m1 = mk(2);
@@ -3999,6 +3995,7 @@ mod tests {
             def_range: Some((line, line)),
             def_name: Some(name.to_string()),
             def_weight: weight,
+            is_markdown_heading: false,
             impl_target: None,
         };
 

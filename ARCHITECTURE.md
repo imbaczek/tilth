@@ -1051,10 +1051,9 @@ for single-line edits — the MCP `tool_edit` parser fills these in
 when the JSON payload omits `end`), and a content string (empty =
 delete). `apply_edits` reads the file, hashes each line, validates
 that the supplied anchors match, and rewrites the file with the
-substituted content. The hash mismatch case is the primary safety: if
-the file changed since `tilth_read`, the agent gets a `HashMismatch`
-back with hashlined context around each failing site, and is forced
-to re-read.
+substituted content. A nonmatching hash refuses the edit and returns
+current hashlined context around the failing anchor. Verify the intended
+range before retrying and re-read when the result lacks context.
 
 `EditResult` is the two-armed enum
 `Applied { diff, context } | HashMismatch(String)` — `diff` is a

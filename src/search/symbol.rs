@@ -109,10 +109,7 @@ fn select_observed_paths(matches: &mut [Match], observed_paths: &AliasPaths) {
 /// real code defs in favor of markdown-heading defs of the same query.
 pub(super) fn stratum_for_display(m: &Match) -> u8 {
     if m.is_definition {
-        u8::from(matches!(
-            tilth_core::detect_file_type(&m.path),
-            FileType::Markdown
-        ))
+        u8::from(m.is_markdown_heading)
     } else {
         2
     }
@@ -530,6 +527,7 @@ fn find_defs_treesitter_meta(
                 def_range: Some((entry.start_line, entry.end_line)),
                 def_name: Some(entry.name),
                 def_weight: 80,
+                is_markdown_heading: false,
                 impl_target: None,
             })
             .collect();
@@ -569,6 +567,7 @@ fn find_defs_treesitter_meta(
                 def_range: Some((entry.start_line, entry.end_line)),
                 def_name: Some(entry.name),
                 def_weight: 100,
+                is_markdown_heading: false,
                 impl_target: None,
             })
             .collect();
@@ -683,6 +682,7 @@ fn walk_for_definitions(
                 def_range: Some((start_row(), end_row)),
                 def_name: Some(query.to_string()),
                 def_weight: (def_ops.weight)(node, lines),
+                is_markdown_heading: false,
                 impl_target: None,
             });
         }
@@ -712,6 +712,7 @@ fn walk_for_definitions(
                         def_range: Some((start_row(), end_row)),
                         def_name: Some(format!("impl {query} for {impl_type}")),
                         def_weight: 80,
+                        is_markdown_heading: false,
                         impl_target: Some(query.to_string()),
                     });
                 }
@@ -740,6 +741,7 @@ fn walk_for_definitions(
                     def_range: Some((start_row(), end_row)),
                     def_name: Some(format!("{class_name} implements {query}")),
                     def_weight: 80,
+                    is_markdown_heading: false,
                     impl_target: Some(query.to_string()),
                 });
             }
@@ -770,6 +772,7 @@ fn walk_for_definitions(
                     )),
                     def_name: Some(query.to_string()),
                     def_weight: (def_ops.weight)(node, lines),
+                    is_markdown_heading: false,
                     impl_target: None,
                 });
             }
@@ -859,6 +862,7 @@ fn find_defs_heuristic_buf(
                 def_range: None,
                 def_name: Some(query.to_string()),
                 def_weight: 60,
+                is_markdown_heading: false,
                 impl_target: None,
             });
         }
@@ -977,6 +981,7 @@ fn find_usages(
                                 def_range: None,
                                 def_name: None,
                                 def_weight: 0,
+                                is_markdown_heading: false,
                                 impl_target: None,
                             }),
                     );
@@ -999,6 +1004,7 @@ fn find_usages(
                             def_range: None,
                             def_name: None,
                             def_weight: 0,
+                            is_markdown_heading: false,
                             impl_target: None,
                         });
                         Ok(true)
@@ -1137,6 +1143,7 @@ fn emit_md_section_match(
         // between them so docs headings outrank passing mentions but
         // never outrank the real source.
         def_weight: 30,
+        is_markdown_heading: true,
         impl_target: None,
     });
 }
@@ -1246,6 +1253,7 @@ mod tests {
             def_range: is_definition.then_some((1, 1)),
             def_name: is_definition.then_some("target".to_string()),
             def_weight: if is_definition { 100 } else { 0 },
+            is_markdown_heading: false,
             impl_target: None,
         };
         let definition = make_match(physical, true);
@@ -1779,12 +1787,13 @@ Body to end.
             def_range: None,
             def_name: None,
             def_weight: weight,
+            is_markdown_heading: [1, 3].contains(&line),
             impl_target: None,
         };
 
         // Pre-cap order (after rank::sort): doc def, code def, doc def, code def, usage.
         let mut matches = vec![
-            mk("test.md", 1, 30, true),
+            mk("doc-alias.txt", 1, 30, true),
             mk("test.js", 2, 30, true),
             mk("test.rst", 3, 30, true),
             mk("test.rs", 4, 70, true),

@@ -550,6 +550,7 @@ fn resolve_range(buf: &[u8], range: &str) -> Result<(usize, usize), TilthError> 
 struct Block {
     start: usize, // 1-indexed inclusive
     end: usize,   // 1-indexed inclusive (clamped to file length)
+    requested_end: usize,
     text: String,
 }
 
@@ -572,14 +573,14 @@ pub fn read_ranges(path: &Path, ranges: &[&str], edit_mode: bool) -> Result<Stri
 
     if blocks.len() == 1 {
         let b = &blocks[0];
-        return Ok(format!("{header}\n\n{}", b.text));
+        return Ok(format!("{header}\n\n{b}"));
     }
 
     let mut out = String::with_capacity(header.len() + total_bytes as usize + blocks.len() * 32);
     out.push_str(&header);
     for b in &blocks {
         let _ = write!(out, "\n\n─── lines {}-{} ───\n", b.start, b.end);
-        out.push_str(&b.text);
+        let _ = write!(out, "{b}");
     }
     Ok(out)
 }
@@ -605,7 +606,7 @@ pub fn read_ranges_with_budget(
     let header = format::file_header(path, total_bytes, total_lines, ViewMode::Section);
 
     if blocks.len() == 1 {
-        let single = format!("{header}\n\n{}", blocks[0].text);
+        let single = format!("{header}\n\n{}", blocks[0]);
         return Ok(crate::budget::apply(&single, budget));
     }
 
@@ -614,7 +615,7 @@ pub fn read_ranges_with_budget(
     let mut remaining = budget.saturating_sub(estimate_tokens(header.len() as u64));
 
     for (i, b) in blocks.iter().enumerate() {
-        let chunk = format!("\n\n─── lines {}-{} ───\n{}", b.start, b.end, b.text);
+        let chunk = format!("\n\n─── lines {}-{} ───\n{b}", b.start, b.end);
         let tokens = estimate_tokens(chunk.len() as u64);
         if tokens <= remaining {
             out.push_str(&chunk);
@@ -688,33 +689,43 @@ fn collect_blocks(
         let selected = String::from_utf8_lossy(&buf[start_byte..end_byte]);
         total_bytes += selected.len() as u64;
         total_lines += (e - s) as u32;
-        let formatted = format_range_block(&selected, start, end, e, edit_mode);
-        blocks.push(Block {
-            start,
-            end: e,
-            text: formatted,
-        });
+        blocks.push(Block::new(&selected, start, end, e, edit_mode));
     }
 
     Ok((blocks, total_bytes, total_lines))
 }
 
-fn format_range_block(
-    text: &str,
-    start: usize,
-    requested_end: usize,
-    end: usize,
-    edit_mode: bool,
-) -> String {
-    let formatted = if edit_mode {
-        format::hashlines(text, start as u32)
-    } else {
-        format::number_lines(text, start as u32)
-    };
-    if requested_end > end {
-        format!("> Requested lines {start}-{requested_end}. Showing {start}-{end} (end of file).\n\n{formatted}")
-    } else {
-        formatted
+impl Block {
+    fn new(text: &str, start: usize, requested_end: usize, end: usize, edit_mode: bool) -> Self {
+        let text = if edit_mode {
+            format::hashlines(text, start as u32)
+        } else {
+            format::number_lines(text, start as u32)
+        };
+        Self {
+            start,
+            end,
+            requested_end,
+            text,
+        }
+    }
+}
+
+impl std::fmt::Display for Block {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            start,
+            end,
+            requested_end,
+            text,
+        } = self;
+        if requested_end > end {
+            write!(
+                f,
+                "> Requested lines {start}-{requested_end}. Showing {start}-{end} (end of file).\n\n"
+            )?;
+        }
+        f.write_str(text)
     }
 }
 
@@ -2280,12 +2291,7 @@ fn collect_blocks_streamed(
         let text = String::from_utf8_lossy(&selected);
         total_bytes += text.len() as u64;
         total_lines += (end - (start - 1)) as u32;
-        let formatted = format_range_block(&text, start, requested_end, end, edit_mode);
-        blocks.push(Block {
-            start,
-            end,
-            text: formatted,
-        });
+        blocks.push(Block::new(&text, start, requested_end, end, edit_mode));
     }
     Ok(Some((blocks, total_bytes, total_lines)))
 }
@@ -2304,14 +2310,14 @@ pub fn read_ranges_streamed(
 
     if blocks.len() == 1 {
         let b = &blocks[0];
-        return Ok(format!("{header}\n\n{}", b.text));
+        return Ok(format!("{header}\n\n{b}"));
     }
 
     let mut out = String::with_capacity(header.len() + total_bytes as usize + blocks.len() * 32);
     out.push_str(&header);
     for b in &blocks {
         let _ = write!(out, "\n\n─── lines {}-{} ───\n", b.start, b.end);
-        out.push_str(&b.text);
+        let _ = write!(out, "{b}");
     }
     Ok(out)
 }
@@ -2330,7 +2336,7 @@ pub fn read_ranges_with_budget_streamed(
     let header = format::file_header(path, total_bytes, total_lines, ViewMode::Section);
 
     if blocks.len() == 1 {
-        let single = format!("{header}\n\n{}", blocks[0].text);
+        let single = format!("{header}\n\n{}", blocks[0]);
         return Ok(crate::budget::apply(&single, budget));
     }
 
@@ -2339,7 +2345,7 @@ pub fn read_ranges_with_budget_streamed(
     let mut remaining = budget.saturating_sub(estimate_tokens(header.len() as u64));
 
     for (i, b) in blocks.iter().enumerate() {
-        let chunk = format!("\n\n─── lines {}-{} ───\n{}", b.start, b.end, b.text);
+        let chunk = format!("\n\n─── lines {}-{} ───\n{b}", b.start, b.end);
         let tokens = estimate_tokens(chunk.len() as u64);
         if tokens <= remaining {
             out.push_str(&chunk);

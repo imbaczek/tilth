@@ -98,6 +98,28 @@ fn section_end_clamps_to_the_last_line() {
 }
 
 #[test]
+fn section_pages_count_only_source_lines_after_clamping() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("notes.txt"), "one\ntwo\n").unwrap();
+    for (offset, line) in [("0", "1  one"), ("1", "2  two")] {
+        let output = text(&read(
+            root.path(),
+            &[
+                "notes.txt",
+                "--section",
+                "1-3",
+                "--limit",
+                "1",
+                "--offset",
+                offset,
+            ],
+        ));
+        assert!(output.contains("of 2 "), "{output}");
+        assert!(output.contains(line), "{output}");
+    }
+}
+
+#[test]
 fn batches_report_file_errors_and_obey_shared_budget() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("one.txt"), "alpha\n".repeat(200)).unwrap();

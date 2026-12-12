@@ -405,6 +405,7 @@ mod tests {
             def_range: is_definition.then_some((line, line)),
             def_name: is_definition.then_some("target".to_string()),
             def_weight: if is_definition { 100 } else { 0 },
+            is_markdown_heading: false,
             impl_target: None,
         }
     }

@@ -69,6 +69,8 @@ pub struct Match {
     pub def_name: Option<String>,
     /// Semantic weight for definition kinds. 0 for usages.
     pub def_weight: u16,
+    /// The definition is a Markdown heading, independent of the displayed path.
+    pub is_markdown_heading: bool,
     /// For impl/implements matches: the trait or interface being implemented.
     /// None for primary definitions and plain usages.
     pub impl_target: Option<String>,

@@ -16,7 +16,7 @@ DO NOT re-read files whose content is already shown in expanded search results.
 
 ```bash
 tilth read <path>                     # smart view: full if small, outline if large
-tilth read <path> --section 45-89      # exact line range
+tilth read <path> --section 45-89      # inclusive line range
 tilth read <path> --section "Foo"      # exact markdown title, any heading level
 tilth read <path> --section "## Foo"   # constrain the title to an ATX heading level
 tilth read <path> --section toc:1.2    # select an address from the outline or hints
@@ -26,6 +26,8 @@ tilth read <path> --full               # request full content (subject to skip/s
 Code outline format: `[<start>-<end>]  <symbol>`. Markdown outlines align `Lines`, `TOC`, and `Heading` columns: `[<start>-<end>]  1.2  ## Foo`. The TOC column omits the repeated `toc:` prefix; select its entry with `--section toc:1.2` (syntax shown once above the table). Sections and source-line pages preserve original line numbers; unpaged full reads return raw content. Edit mode uses hash anchors. Binary files print `[skipped]`; lockfiles and generated code print `[generated]`; minified bundles return a `[minified]` summary.
 
 Markdown section titles match exactly, with an optional ATX level prefix (`#` through `######`). Ambiguous titles report parent paths, line ranges, and selectable `toc:` addresses; missing titles suggest nearby headings with addresses. `toc:1.2` selects the second child of the first root ATX section. Indices start at 1; skipped heading levels add no phantom entries, and container headings follow section containment. Addresses follow document order and may change when headings move. Valid line ranges such as `123-456` take precedence; use an ATX prefix to select a title that looks like a range or starts with `toc:`. Setext headings are unsupported.
+
+If an unpaged line range starts within the file and ends past EOF, the read stops at the last line and reports the range shown.
 
 Directory reads start with a README preview (up to eight lines / 4 KiB; README.md, README, README.txt, then other README extensions). Each immediate subdirectory on the selected page gets its own README preview and overview counts of files, source files, and subdirectories, walking at most three levels like the default overview. Counts honor ignore rules, exclude symlinks, and report capped walks as partial. Root counts cover immediate entries. Offset/limit page immediate children by name; previews and summaries do not consume page slots. Output remains subject to the shared token budget.
 
@@ -104,7 +106,7 @@ The shape of the query picks the mode:
 | `/pattern/` or `/pattern/flags` | Regex search | `tilth "/week/i"` |
 | An existing file path | Read the file | `tilth src/main.rs` |
 
-Symbol search matches the identifier exactly, including case.
+Symbol search matches the identifier exactly, including case. Code definitions rank ahead of matching Markdown headings.
 
 Search scopes accept directories, files, and quoted globs of files or directories. Repeat `--scope` to combine selections. Globs honor ignore rules; expansion stops with an error beyond 100,000 visited entries or 1,000 matching paths across the request. Narrow the scope when a limit is reached. Missing selections report errors and up to five similar filenames (normalized Levenshtein similarity ≥0.8). If none qualify, lower-confidence suggestions require similarity ≥0.4, the same extension, and a shared whole stem component of at least two characters (e.g. `wal-checkpoint.lisp` → `wal.lisp`). Otherwise nearby directory hints are offered. Hints fit within the response budget; suggestions do not select a replacement or widen the search. Valid scopes can still return results alongside failed scopes.
 
@@ -297,6 +299,7 @@ Other tools:
 - Use `tilth_grok` for one symbol's definition and relationships. Use `tilth_trace` to follow calls across multiple hops.
 - `tilth_deps` before changing a signature, renaming or removing an export, or changing behaviour that callers rely on.
 - `tilth_write` replaces the host's Edit and Write tools. Group writes to several files into one call. `mode: "hash"` takes `edits`, each with a `start` anchor from `tilth_read`, an optional `end`, and `content`. `"overwrite"` and `"append"` take `content`. Set `overwrite: true` to replace an existing file in overwrite mode. A multi-file call can partly succeed, so read each file's result.
+- If a hash edit reports a mismatch, verify the intended range against the current text in the result. Re-read if you need more context, then retry with current anchors.
 
 ## Pagination and budget
 
