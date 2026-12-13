@@ -1137,7 +1137,7 @@ mod tests {
         let bloom = crate::index::bloom::BloomFilterCache::new();
         let result = analyze_deps(&target, root, &bloom).unwrap();
         assert_eq!(result.total_dependents, 2);
-        let output = format_deps(&result, root, None);
+        let output = format_deps(&result, root, None).replace('\\', "/");
         assert!(output.contains("src/a.ts"), "{output}");
         assert!(output.contains("src/b.ts"), "{output}");
         assert!(!output.contains("src/unrelated.ts"), "{output}");
@@ -1165,7 +1165,9 @@ mod tests {
         let bloom = crate::index::bloom::BloomFilterCache::new();
         let result = analyze_deps(&barrel, root, &bloom).unwrap();
         assert_eq!(result.total_dependents, 1);
-        assert!(format_deps(&result, root, None).contains("src/client.ts"));
+        assert!(format_deps(&result, root, None)
+            .replace('\\', "/")
+            .contains("src/client.ts"));
     }
 
     #[test]

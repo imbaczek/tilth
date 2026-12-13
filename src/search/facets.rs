@@ -58,10 +58,12 @@ pub(super) fn is_test_match(m: &Match) -> bool {
     let physical = m.path.canonicalize().unwrap_or_else(|_| m.path.clone());
     let path_str = physical.to_string_lossy();
     if path_str.contains("_test.")
-        || path_str.contains("/test/")
-        || path_str.contains("/tests/")
         || path_str.contains("_spec.")
-        || path_str.contains("/spec/")
+        || physical.parent().is_some_and(|parent| {
+            parent.components().any(|component| {
+                matches!(component, std::path::Component::Normal(name) if name == "test" || name == "tests" || name == "spec")
+            })
+        })
     {
         return true;
     }
