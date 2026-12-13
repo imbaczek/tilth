@@ -135,7 +135,7 @@ toml = "1.1"
 # (handled manually — no framework needed)
 
 # Stable noncryptographic conditional-read validators (MurmurHash3 x64_128).
-murmur3 = "0.5"
+murmur3 = "0.6"
 
 # String similarity (char-aware Levenshtein for filename / heading suggestions)
 strsim = "0.11"
