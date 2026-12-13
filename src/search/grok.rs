@@ -2089,7 +2089,13 @@ fn is_self_definition(
     canonical_target: &Path,
     target: &ResolvedTarget,
 ) -> bool {
-    callee.file == canonical_target && callee.start_line == target.start_line
+    callee.start_line == target.start_line
+        && (callee.file == target.path
+            || callee.file == canonical_target
+            || callee
+                .file
+                .canonicalize()
+                .is_ok_and(|path| path == canonical_target))
 }
 
 /// Is this caller match a recursive call from inside the target's own body?
