@@ -178,7 +178,7 @@ fn glob_scopes_are_stable_deduplicated_and_do_not_widen() {
     assert_eq!(out, stdout(cli(root.path(), &args)));
     assert!(out.contains("alpha.rs") && out.contains("beta.rs"), "{out}");
     assert!(
-        !out.contains("nested/") && !out.contains("other.py"),
+        !out.replace('\\', "/").contains("nested/") && !out.contains("other.py"),
         "{out}"
     );
     assert_eq!(out.matches("[definition]").count(), 2, "{out}");
@@ -186,7 +186,10 @@ fn glob_scopes_are_stable_deduplicated_and_do_not_widen() {
         root.path(),
         &["needle", "--scope", "src/*", "--expand=0"],
     ));
-    assert!(out.contains("nested/alpha.rs"), "directory glob: {out}");
+    assert!(
+        out.replace('\\', "/").contains("nested/alpha.rs"),
+        "directory glob: {out}"
+    );
     let out = stdout(cli(
         root.path(),
         &[

@@ -120,6 +120,7 @@ fn substring_locations_use_full_counts_and_direct_directories() {
             "-q", "needle", "--kind", "symbol", "--limit", "1", "--scope", ".", "--scope", "alpha",
         ],
     );
+    let out = out.replace('\\', "/");
     assert!(
         out.contains("> Files: alpha/a.rs (4), beta/c.rs (3), alpha/b.rs (2)"),
         "{out}"
@@ -136,7 +137,8 @@ fn substring_locations_use_full_counts_and_direct_directories() {
         ],
     );
     assert!(
-        page.contains("> Files: alpha/a.rs (4), beta/c.rs (3), alpha/b.rs (2)"),
+        page.replace('\\', "/")
+            .contains("> Files: alpha/a.rs (4), beta/c.rs (3), alpha/b.rs (2)"),
         "{page}"
     );
     let scoped = search(

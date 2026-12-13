@@ -79,7 +79,7 @@ fn cli_all_failed_scopes_exit_two_with_separate_ranked_hints() {
         }
         let output = command.output().unwrap();
         assert_eq!(output.status.code(), Some(2));
-        let stderr = String::from_utf8(output.stderr).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap().replace('\\', "/");
         assert_eq!(
             stderr.matches("did you mean directories:").count(),
             2,
@@ -115,7 +115,7 @@ fn cli_single_missing_scope_exits_two_and_intermediate_typo_is_repaired() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8(output.stderr).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap().replace('\\', "/");
     assert!(
         stderr.contains("did you mean directories: \"quant/transformers\""),
         "{stderr}"
@@ -208,7 +208,7 @@ fn map_reports_each_missing_scope_and_parent_relative_hints_are_usable() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8(output.stderr).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap().replace('\\', "/");
     assert!(
         stderr.contains("did you mean directories: \"../quant/transformers\""),
         "{stderr}"

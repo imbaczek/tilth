@@ -1185,10 +1185,19 @@ fn no_callers_message(target: &str, scope: &Path, target_seen: bool, glob: Optio
 
 /// Simple ranking: context file first, then by path length (proximity heuristic).
 fn rank_callers(callers: &mut [CallerMatch], scope: &Path, context: Option<&Path>) {
+    let scoped_context = context.and_then(|path| {
+        let path = path.canonicalize().ok()?;
+        let root = scope.canonicalize().ok()?;
+        path.strip_prefix(root)
+            .ok()
+            .map(|relative| scope.join(relative))
+    });
     callers.sort_by(|a, b| {
         // Context file wins
-        if let Some(ctx) = context {
-            match (a.path == ctx, b.path == ctx) {
+        if context.is_some() {
+            let is_context =
+                |path: &Path| Some(path) == context || Some(path) == scoped_context.as_deref();
+            match (is_context(&a.path), is_context(&b.path)) {
                 (true, false) => return std::cmp::Ordering::Less,
                 (false, true) => return std::cmp::Ordering::Greater,
                 _ => {}

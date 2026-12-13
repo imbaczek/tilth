@@ -183,11 +183,14 @@ pub fn analyze_deps_with_options(
                 .collect(),
         });
     }
-    // Canonicalize for reliable path comparison (callers return absolute paths).
+    // Use the same physical path spelling for the target and the walk.
     let path = &path.canonicalize().map_err(|e| TilthError::IoError {
         path: path.to_path_buf(),
         source: e,
     })?;
+    let scope = &scope
+        .canonicalize()
+        .map_err(|source| crate::error::scope_io_error(scope, source))?;
 
     let content = crate::read::source::text(path).map_err(|e| TilthError::IoError {
         path: path.clone(),
@@ -492,8 +495,13 @@ fn find_importers_impl(
             let file_edges: Vec<_> = js_module_sources_from_file(importer, lang)
                 .into_iter()
                 .filter_map(|(source, reexport)| {
-                    resolve_import_source(importer, &source, lang)
-                        .map(|imported| (importer.to_path_buf(), imported, reexport))
+                    resolve_import_source(importer, &source, lang).map(|imported| {
+                        (
+                            importer.to_path_buf(),
+                            imported.canonicalize().unwrap_or(imported),
+                            reexport,
+                        )
+                    })
                 })
                 .collect();
             if !file_edges.is_empty() {

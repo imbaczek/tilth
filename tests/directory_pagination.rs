@@ -235,9 +235,9 @@ fn paging_options_are_applied_across_views() {
         2,
         "{output}"
     );
-    let output = success(root.path(), &["*.txt", "--limit", "2", "--budget", "80"]);
+    let output = success(root.path(), &["*.txt", "--limit", "2", "--budget", "140"]);
     assert!(output.contains("Showing"), "{output}");
-    assert!(output.len() <= 80 * 4 + 1, "{output}");
+    assert!(output.len() <= 140 * 4 + 1, "{output}");
 }
 
 #[test]

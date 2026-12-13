@@ -204,7 +204,13 @@ pub(crate) fn parse_anchor(s: &str) -> Option<(usize, u16)> {
 /// Path relative to scope for cleaner output, as [`shown::path`] prints it.
 /// Falls back to full path.
 pub(crate) fn rel(path: &Path, scope: &Path) -> String {
-    let relative = path.strip_prefix(scope).unwrap_or(path);
+    let relative = path.strip_prefix(scope).unwrap_or_else(|_| {
+        scope
+            .canonicalize()
+            .ok()
+            .and_then(|root| path.strip_prefix(root).ok())
+            .unwrap_or(path)
+    });
     let shown_path = if relative.as_os_str().is_empty() {
         path.file_name().map_or(path, Path::new)
     } else {

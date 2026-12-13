@@ -2877,7 +2877,12 @@ mod tests {
                 "visible file missing: {rels:?}"
             );
             assert_eq!(
-                rels.contains("ignored/hidden.rs"),
+                rels.contains(
+                    &Path::new("ignored")
+                        .join("hidden.rs")
+                        .to_string_lossy()
+                        .into_owned()
+                ),
                 !enabled,
                 "unexpected gitignore behavior with enabled={enabled}: {rels:?}"
             );

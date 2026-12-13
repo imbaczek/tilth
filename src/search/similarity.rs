@@ -202,12 +202,23 @@ fn filename_suggestions(
                     Err(_) => return (Vec::new(), true, false),
                 }
             };
-            match query_path.strip_prefix(&absolute_root) {
-                Ok(relative) => relative,
-                Err(_) => continue,
+            if let Ok(relative) = query_path.strip_prefix(&absolute_root) {
+                relative.to_path_buf()
+            } else {
+                let Some((parent, name)) = query_path.parent().zip(query_path.file_name()) else {
+                    continue;
+                };
+                let (Ok(parent), Ok(root)) = (parent.canonicalize(), absolute_root.canonicalize())
+                else {
+                    continue;
+                };
+                let Ok(relative) = parent.strip_prefix(root) else {
+                    continue;
+                };
+                relative.join(name)
             }
         } else {
-            query_path
+            normalized_query.clone()
         };
         let path_shaped = scoped_query.components().count() > 1;
         let with_extension = scoped_query.extension().is_some();

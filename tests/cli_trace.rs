@@ -416,7 +416,8 @@ fn mixed_language_file_cap_keeps_lisp_and_reports_external_callees() {
         &["set-backend-state", "--direction", "callers"],
     ));
     assert!(
-        out.contains("caller  z-lisp/backend.lisp:2 -> set-backend-state"),
+        out.replace('\\', "/")
+            .contains("caller  z-lisp/backend.lisp:2 -> set-backend-state"),
         "{out}"
     );
     assert!(!out.contains("external_c"), "{out}");

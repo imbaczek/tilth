@@ -602,7 +602,7 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
         assert_eq!(
             minimal_scopes(&[root.clone(), nested.clone()]),
-            vec![root.canonicalize().unwrap(), nested.canonicalize().unwrap()]
+            vec![root, nested]
         );
     }
 
@@ -1016,10 +1016,7 @@ mod tests {
         .expect("one-root content search should succeed");
 
         assert_eq!(result.total_found, 31);
-        assert_eq!(
-            result.scope_counts,
-            vec![(root.canonicalize().unwrap(), 31)]
-        );
+        assert_eq!(result.scope_counts, vec![(root, 31)]);
         assert_eq!(result.matches.len(), 10);
         assert_eq!(result.facet_totals.tests, 31);
     }
@@ -1041,10 +1038,10 @@ mod tests {
             "overlap_ledger_needle\n".repeat(360),
         )
         .unwrap();
-        let parent_canonical = parent.canonicalize().unwrap();
-        let child_canonical = child.canonicalize().unwrap();
-
-        for scopes in [vec![parent.clone(), child.clone()], vec![child, parent]] {
+        for scopes in [
+            vec![parent.clone(), child.clone()],
+            vec![child.clone(), parent.clone()],
+        ] {
             let combined =
                 content_raw_scopes("overlap_ledger_needle", &scopes, None, Some("*.rs"), false)
                     .expect("overlapping content search should succeed");
@@ -1057,11 +1054,11 @@ mod tests {
             assert!(combined
                 .scope_counts
                 .iter()
-                .any(|(scope, count)| { scope == &parent_canonical && *count == 710 }));
+                .any(|(scope, count)| { scope == &parent && *count == 710 }));
             assert!(combined
                 .scope_counts
                 .iter()
-                .any(|(scope, count)| { scope == &child_canonical && *count == 350 }));
+                .any(|(scope, count)| { scope == &child && *count == 350 }));
         }
     }
 
@@ -1265,7 +1262,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
+        let root = &tmp.path().canonicalize().unwrap();
         let physical = root.join("other.rs");
         let alias = root.join("target.rs");
         let competitor = root.join("targetish.rs");
@@ -1283,10 +1280,11 @@ mod tests {
             .alias_paths
             .insert((physical.clone(), false), vec![physical.clone(), alias]);
         let mut collected = Some(collected);
-        let combined = combine_scoped_results(&[root.to_path_buf()], false, None, None, |_| {
-            Ok(collected.take().expect("one root"))
-        })
-        .unwrap();
+        let combined =
+            combine_scoped_results(std::slice::from_ref(root), false, None, None, |_| {
+                Ok(collected.take().expect("one root"))
+            })
+            .unwrap();
         assert_eq!(combined.total_found, 2);
         assert_eq!(combined.matches[0].path, physical);
     }

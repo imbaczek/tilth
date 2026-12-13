@@ -717,6 +717,8 @@ fn grok_collect(
         || matches!(section, Some(Section::Callers | Section::Tests))
     {
         let symbols: HashSet<String> = std::iter::once(target.name.clone()).collect();
+        let physical_scope = scope.canonicalize().unwrap_or_else(|_| scope.to_path_buf());
+        let scope = physical_scope.as_path();
         let ts_owner = if matches!(lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript) {
             section_owner
                 .as_deref()

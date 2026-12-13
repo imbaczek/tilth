@@ -54,16 +54,20 @@ fn commonlisp_symbol_probe_preserves_files_globs_and_other_languages() {
     fs::write(root.path().join("notes-state.txt"), "notes\n").unwrap();
     let symbol = run(&["*state*"], root.path());
     assert!(symbol.contains("[definition]"), "{symbol}");
-    fs::write(
-        root.path().join("*state*"),
-        "literal filename takes priority\n",
-    )
-    .unwrap();
-    let file = run(&["*state*"], root.path());
-    assert!(
-        file.contains("literal filename takes priority") && !file.contains("[definition]"),
-        "{file}"
-    );
+    // Windows reserves '*' in filenames.
+    #[cfg(not(windows))]
+    {
+        fs::write(
+            root.path().join("*state*"),
+            "literal filename takes priority\n",
+        )
+        .unwrap();
+        let file = run(&["*state*"], root.path());
+        assert!(
+            file.contains("literal filename takes priority") && !file.contains("[definition]"),
+            "{file}"
+        );
+    }
     fs::write(root.path().join("notes-state.txt"), "notes\n").unwrap();
     let glob = run(&["*state.txt"], root.path());
     assert!(

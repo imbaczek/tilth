@@ -1102,6 +1102,7 @@ mod tests {
             out.contains(&scope_header),
             "combined search should report the requested scopes: {out}"
         );
+        let out = out.replace('\\', "/");
         let def_pos = out.find("later/lib.rs").expect("missing later definition");
         let usage_pos = out.find("earlier/usage.rs").expect("missing earlier usage");
         assert!(
@@ -2155,6 +2156,7 @@ mod context_tests {
                 &Arc::new(BloomFilterCache::new()),
             )
             .unwrap();
+            let out = out.replace('\\', "/");
             assert!(out.contains("b/m.rs"), "{out}");
             assert!(!out.contains("a/m.rs"), "{out}");
         }
